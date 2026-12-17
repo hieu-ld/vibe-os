@@ -6,15 +6,31 @@
 # bản 2.1.308): model, context_window.used_percentage, rate_limits.five_hour /
 # seven_day { used_percentage, resets_at } — rate_limits chỉ có với tài khoản
 # gói Claude, sau lần trả lời đầu.
-#   1. Có rate_limits → ghi ~/.cache/samhie/claude.json cho thanh trên
-#      (bar/ClaudePopup.qml). Không có thì GIỮ file cũ — đừng xoá số đang hiện.
+#   1. Có rate_limits → gộp với ~/.cache/samhie/claude.json rồi ghi lại cho
+#      thanh trên (bar/ClaudePopup.qml). Không có thì GIỮ file cũ — đừng xoá số
+#      đang hiện. Gộp từng cửa sổ: cửa sổ mới hơn (resets_at sau hơn >10 phút)
+#      thắng, cùng cửa sổ thì lấy số cao hơn (% chỉ tăng trong một cửa sổ).
+#      Nhiều nơi cùng tiêu một quota — các phiên Claude khác, app khác (có thể ghi
+#      file này) — nên phiên này hiện số mới nhất chứ không chỉ số của nó.
 #   2. In một dòng dưới ô gõ: "Opus 5.5 · context 15% · 5h 34% · 7d 52%".
+#      Làm tròn như thanh trên và crew.
 # Không đụng token đăng nhập, không gọi mạng.
 set -u
 in=$(cat)
 
 dir=${XDG_CACHE_HOME:-$HOME/.cache}/samhie
 if printf '%s' "$in" | jq -e '.rate_limits.five_hour or .rate_limits.seven_day' >/dev/null 2>&1; then
+    old=$(jq -c '.rate_limits // {}' "$dir/claude.json" 2>/dev/null) || old='{}'
+    [ -n "$old" ] || old='{}'
+    in=$(printf '%s' "$in" | jq -c --argjson old "$old" '
+        def pick(a; b):
+            if a == null then b elif b == null then a
+            elif ((a.resets_at // 0) - (b.resets_at // 0)) > 600 then a
+            elif ((b.resets_at // 0) - (a.resets_at // 0)) > 600 then b
+            elif (a.used_percentage // 0) >= (b.used_percentage // 0) then a else b end;
+        .rate_limits.five_hour = pick(.rate_limits.five_hour; $old.five_hour)
+        | .rate_limits.seven_day = pick(.rate_limits.seven_day; $old.seven_day)
+        | .rate_limits |= with_entries(select(.value != null))') || exit 0
     mkdir -p "$dir" &&
         printf '%s' "$in" | jq -c '{at: (now | floor), rate_limits: .rate_limits}' >"$dir/.claude.json.$$" &&
         mv -f "$dir/.claude.json.$$" "$dir/claude.json"
@@ -22,7 +38,7 @@ if printf '%s' "$in" | jq -e '.rate_limits.five_hour or .rate_limits.seven_day' 
 fi
 
 printf '%s' "$in" | jq -r '
-    def pct: if . == null then empty else "\(. | floor)%" end;
+    def pct: if . == null then empty else "\(. | round)%" end;
     [ .model.display_name // empty,
       (.context_window.used_percentage | pct | "context " + .),
       (.rate_limits.five_hour.used_percentage | pct | "5h " + .),

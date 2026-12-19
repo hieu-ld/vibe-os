@@ -25,10 +25,19 @@ fi
 pkill -x quickshell; sleep 0.5
 if [ "${1:-}" = restore ]; then
     p=/usr/share/samhie/quickshell
+    unset SAMHIE_ASSISTANT_HELPER
 else
     rm -rf "$dev"
     cp -a "$repo/files/system/usr/share/samhie/quickshell" "$dev"
     p=$dev
+    # Script S-bot của repo (lệnh `assistant chat …` có thể chưa có trong
+    # image, /usr chỉ đọc): chép ra $dev-bin, khung chat dùng nó qua
+    # SAMHIE_ASSISTANT_HELPER. Dịch vụ model vẫn chạy bản image.
+    rm -rf "$dev-bin"
+    mkdir -p "$dev-bin"
+    cp -a "$repo/files/system/usr/libexec/samhie/assistant" \
+          "$repo/files/system/usr/libexec/samhie/assistant-journal" "$dev-bin/"
+    export SAMHIE_ASSISTANT_HELPER=$dev-bin/assistant
 fi
 cd /
 SAMHIE_SHELL=/usr/share/samhie/quickshell \

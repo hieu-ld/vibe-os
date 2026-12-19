@@ -31,7 +31,9 @@ import "sessions.js" as Sessions
 PanelWindow {
     id: root
 
-    readonly property string helper: "/usr/libexec/samhie/assistant"
+    // SAMHIE_ASSISTANT_HELPER: chỉ tools/qs-dev.sh đặt, để thử script của
+    // repo khi image còn bản cũ. Bình thường là bản trong image.
+    readonly property string helper: Quickshell.env("SAMHIE_ASSISTANT_HELPER") || "/usr/libexec/samhie/assistant"
     readonly property string endpoint: "http://127.0.0.1:8083"
     readonly property string header: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state")
         + "/samhie/assistant/header"
@@ -473,7 +475,12 @@ PanelWindow {
         const j = jobs[0]
         jobs = jobs.slice(1)
         const lines = text.replace(/\n+$/, "").split("\n")
-        const status = lines.pop() ?? ""
+        let status = lines.pop() ?? ""
+        // Không có dòng trạng thái: script không chạy được hoặc là bản cũ
+        // chưa có `assistant chat` (đo 2026-12-19: qs-dev.sh với image cũ →
+        // "Couldn't check the password ()").
+        if (status === "")
+            status = "error: no answer from " + root.helper + ", it may be an older version"
         onJob(j, status, lines)
         nextJob()
     }
@@ -488,7 +495,8 @@ PanelWindow {
                 passFor = ""
                 afterUnlock(what)
             } else
-                passError = status === "wrong" ? "Wrong password." : "Couldn't check the password (" + status + ")."
+                passError = status === "wrong" ? "Wrong password."
+                    : "Couldn't check the password (" + status.replace(/^error: /, "") + ")."
         } else if (j.kind === "save") {
             if (status === "wrong") {
                 // Mật khẩu không còn khớp (check.gpg đổi?): giữ lại, hỏi lại.
@@ -499,13 +507,13 @@ PanelWindow {
                 if (passFor === "")
                     askPass("save")
             } else if (status !== "ok")
-                lastError = "Couldn't save this chat (" + status + ")."
+                lastError = "Couldn't save this chat (" + status.replace(/^error: /, "") + ")."
         } else if (j.kind === "list" || j.kind === "load") {
             if (status === "wrong") {
                 pass = ""
                 say("Wrong password for saved chats.")
             } else if (status !== "ok")
-                say("Couldn't read saved chats (" + status + ").")
+                say("Couldn't read saved chats (" + status.replace(/^error: /, "") + ").")
             else if (j.kind === "load")
                 openLoaded(j.extra, lines)
             else {

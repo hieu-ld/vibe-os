@@ -68,6 +68,10 @@ PanelWindow {
             show()
     }
     function show() {
+        // Mở khung = gõ được ngay: lớp hiện ra với on_demand thì Hyprland
+        // trao bàn phím (đặt TRƯỚC open để lần map đầu đã là on_demand).
+        kbdPulse.stop()
+        kbd = "ondemand"
         open = true
         idleStop.stop()
         if (server === "off" || server === "error")
@@ -76,6 +80,43 @@ PanelWindow {
     function close() {
         open = false
         idleStop.restart()
+    }
+
+    // ── Bàn phím ──────────────────────────────────────────────────────────
+    // Lỗi (Rogg 2026-12-19): lỡ đưa chuột/bấm vào S-bot thì bấm lại khung
+    // nhắn tin vẫn không gõ được, con trỏ cứ ở ô nhập của S-bot. Đọc mã
+    // Hyprland 0.57 (src/input/InputManager.cpp, desktop/view/LayerSurface.cpp):
+    //  - lớp on_demand được trao bàn phím chỉ vì CHUỘT ĐI QUA (mouseMoveUnified,
+    //    kể cả follow_mouse = 2), mà "cửa sổ đang focus" của Hyprland vẫn là app cũ;
+    //  - bấm vào cửa sổ chỉ đổi focus khi cửa sổ đó KHÁC "cửa sổ đang focus"
+    //    (processMouseDownNormal) → bấm lại đúng app cũ thì bàn phím ở lại S-bot;
+    //  - lớp đổi sang none khi đang giữ bàn phím → Hyprland trả bàn phím cho
+    //    cửa sổ focus gần nhất; none → exclusive thì lớp lấy bàn phím, rồi
+    //    exclusive → on_demand thì vẫn giữ (chuột đang ở trên lớp).
+    // Nên: samhie.lua gửi mọi cú bấm chuột trái (không nuốt) tới
+    // clickAnywhere(). Bấm ngoài khung → "none" (trả bàn phím, chuột đi qua
+    // cũng không giành nữa); bấm vào khung → giành lại bằng nhịp exclusive.
+    // "none" | "exclusive" | "ondemand"
+    property string kbd: "ondemand"
+    function clickAnywhere() {
+        if (!open)
+            return
+        if (pointerIn.hovered) {
+            if (kbd === "none") {
+                kbd = "exclusive"
+                kbdPulse.restart()
+            }
+        } else if (kbd !== "none") {
+            kbdPulse.stop()
+            kbd = "none"
+        }
+    }
+    // Exclusive chặn mọi app khác nhận phím: chỉ giữ đủ một nhịp để Hyprland
+    // trao bàn phím, rồi về on_demand.
+    Timer {
+        id: kbdPulse
+        interval: 150
+        onTriggered: if (root.kbd === "exclusive") root.kbd = "ondemand"
     }
 
     // ── Máy chủ model ──────────────────────────────────────────────────────
@@ -1142,7 +1183,8 @@ PanelWindow {
     exclusiveZone: 0
     WlrLayershell.layer: WlrLayer.Top
     WlrLayershell.namespace: "samhie-assistant"
-    WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
+    WlrLayershell.keyboardFocus: kbd === "none" ? WlrKeyboardFocus.None
+        : kbd === "exclusive" ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.OnDemand
 
     onVisibleChanged: if (visible) input.forceActiveFocus()
 
@@ -1153,6 +1195,9 @@ PanelWindow {
         color: Theme.c.card
         border.width: 1
         border.color: Theme.c.subSecondary
+
+        // Chuột có đang ở trên khung không (clickAnywhere).
+        HoverHandler { id: pointerIn }
 
         // ── Đầu khung: mặt S-bot + tên + trạng thái ──────────────────────
         Item {

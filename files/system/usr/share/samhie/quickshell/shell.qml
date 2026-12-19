@@ -206,6 +206,14 @@ ShellRoot {
             sbot.toggle()
         }
     }
+    // Mọi cú bấm chuột trái, không nuốt (samhie.lua): bấm ra ngoài S-bot thì
+    // trả bàn phím cho app (xem Assistant.qml, phần Bàn phím).
+    GlobalShortcut {
+        appid: "samhie"
+        name: "assistant-click"
+        description: "Left click anywhere (S-bot gives the keyboard back)"
+        onPressed: sbot.clickAnywhere()
+    }
     IpcHandler {
         target: "assistant"
         function toggle(): void { sbot.toggle() }

@@ -38,6 +38,11 @@ else
     cp -a "$repo/files/system/usr/libexec/samhie/assistant" \
           "$repo/files/system/usr/libexec/samhie/assistant-journal" "$dev-bin/"
     export SAMHIE_ASSISTANT_HELPER=$dev-bin/assistant
+    # Cú bấm chuột báo cho S-bot (samhie.lua của repo có, image cũ thì chưa):
+    # thêm vào Hyprland đang chạy, mất khi Hyprland nạp lại cấu hình.
+    if command -v hyprctl >/dev/null && ! hyprctl binds 2>/dev/null | grep -q assistant-click; then
+        hyprctl eval 'hl.bind("mouse:272", hl.dsp.global("samhie:assistant-click"), { non_consuming = true })' >/dev/null
+    fi
 fi
 cd /
 SAMHIE_SHELL=/usr/share/samhie/quickshell \

@@ -482,6 +482,10 @@ hl.bind(mod .. " + V",         hl.dsp.global("samhie:clipboard"))
 
 -- Win+A: S-bot, trợ lý AI chạy trên máy (Quickshell, quickshell/assistant/).
 hl.bind(mod .. " + A",         hl.dsp.global("samhie:assistant"))
+-- Mọi cú bấm chuột trái, KHÔNG nuốt (app vẫn nhận cú bấm): S-bot biết bấm
+-- ra ngoài khung để trả bàn phím cho app. Hyprland không tự trả khi bấm
+-- lại đúng app vừa dùng (xem Assistant.qml, phần Bàn phím).
+hl.bind("mouse:272",           hl.dsp.global("samhie:assistant-click"), { non_consuming = true })
 
 -- Chụp màn hình kiểu Windows: tự lưu vào Storage/Pictures/Screenshots + copy
 -- vào clipboard; bấm vào thông báo để vẽ lên ảnh (swappy).

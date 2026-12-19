@@ -18,11 +18,20 @@
 #  - HTTP thường (không mã hoá) và mọi phương thức khác CONNECT.
 # Mỗi quyết định ghi một dòng ra stdout (podman logs samhie-sandbox-proxy).
 #
+# DNS: proxy nằm trên hai mạng, /etc/resolv.conf của nó chỉ tới aardvark-dns
+# của mạng --internal, mà mạng internal không hỏi DNS ra ngoài → mọi tên đều
+# "noresolve" (máy Rogg 2026-12-19, log: noresolve pypi.org). Nên proxy tự hỏi
+# DNS (UDP cổng 53, bản tối giản bên dưới) tới máy chủ DNS thật của máy chủ
+# (biến SAMHIE_DNS, script assistant đọc từ /run/systemd/resolve/resolv.conf);
+# không có hoặc không trả lời thì mới thử bộ phân giải của hệ thống.
+#
 # Chỉ thư viện chuẩn. Kiểm bằng `python3 -I tools/test-sbot-sandbox-proxy.py`.
 import asyncio
 import ipaddress
 import os
+import random
 import socket
+import struct
 import sys
 
 PORT = int(os.environ.get("SAMHIE_PROXY_PORT", "3128"))
@@ -45,6 +54,20 @@ def parse_allow(text):
 ALLOW = parse_allow(os.environ.get("SAMHIE_ALLOW", ""))
 
 
+def parse_dns(text):
+    out = []
+    for word in text.split():
+        try:
+            out.append(str(ipaddress.ip_address(word)))
+        except ValueError:
+            pass
+    return out
+
+
+DNS_SERVERS = parse_dns(os.environ.get("SAMHIE_DNS", ""))
+DNS_PORT = 53
+
+
 def allowed(host, allow=None):
     allow = ALLOW if allow is None else allow
     host = host.lower().rstrip(".")
@@ -65,9 +88,70 @@ def public(ip):
     return a.is_global and not a.is_multicast
 
 
+def dns_query(server, host, qtype, timeout=3):
+    """Hỏi một máy chủ DNS (UDP) bản ghi A (1) hoặc AAAA (28) của host.
+    Trả về danh sách địa chỉ; lỗi hay trả lời lạ → []."""
+    qid = random.getrandbits(16)
+    try:
+        labels = host.encode("idna").split(b".")
+    except UnicodeError:
+        return []
+    if any(not l or len(l) > 63 for l in labels):
+        return []
+    q = (struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0)
+         + b"".join(bytes([len(l)]) + l for l in labels) + b"\0" + struct.pack(">HH", qtype, 1))
+    family = socket.AF_INET6 if ":" in server else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM) as s:
+            s.settimeout(timeout)
+            s.connect((server, DNS_PORT))
+            s.send(q)
+            data = s.recv(4096)
+    except OSError:
+        return []
+    try:
+        rid, flags, qd, an, _, _ = struct.unpack(">HHHHHH", data[:12])
+        if rid != qid or not flags & 0x8000 or flags & 0x000F:
+            return []
+
+        def skip_name(off):
+            while True:
+                n = data[off]
+                if n == 0:
+                    return off + 1
+                if n & 0xC0 == 0xC0:
+                    return off + 2
+                off += n + 1
+        off = 12
+        for _ in range(qd):
+            off = skip_name(off) + 4
+        out = []
+        for _ in range(an):
+            off = skip_name(off)
+            typ, cls, _, rdlen = struct.unpack(">HHIH", data[off:off + 10])
+            off += 10
+            rd = data[off:off + rdlen]
+            off += rdlen
+            if cls == 1 and typ == 1 and rdlen == 4:
+                out.append(socket.inet_ntop(socket.AF_INET, rd))
+            elif cls == 1 and typ == 28 and rdlen == 16:
+                out.append(socket.inet_ntop(socket.AF_INET6, rd))
+        return out
+    except (IndexError, struct.error):
+        return []
+
+
 async def resolve(host, port):
-    infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    return [i[4][0] for i in infos]
+    loop = asyncio.get_running_loop()
+    for server in DNS_SERVERS:
+        ips = []
+        for qtype in (1, 28):  # IPv4 trước
+            ips += await loop.run_in_executor(None, dns_query, server, host, qtype)
+        if ips:
+            return ips
+    infos = await asyncio.wait_for(loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), 5)
+    # IPv4 trước: mạng podman rootless thường không có đường IPv6 ra ngoài.
+    return sorted({i[4][0] for i in infos}, key=lambda ip: ":" in ip)
 
 
 def log(*parts):
@@ -148,14 +232,15 @@ async def handle(reader, writer):
                         f"Blocked by the Samhie sandbox: {host} points to a private address.")
             return
         up = None
-        for ip in ips:
+        errors = []
+        for ip in ips[:6]:
             try:
-                up = await asyncio.wait_for(asyncio.open_connection(ip, 443), CONNECT_TIMEOUT)
+                up = await asyncio.wait_for(asyncio.open_connection(ip, 443), 6)
                 break
-            except (OSError, asyncio.TimeoutError):
-                continue
+            except (OSError, asyncio.TimeoutError) as e:
+                errors.append(f"{ip}: {type(e).__name__}")
         if up is None:
-            log("unreachable", host)
+            log("unreachable", host, "; ".join(errors))
             await reply(writer, "502 Bad Gateway", f"Could not connect to {host}.")
             return
         log("allow", host)
@@ -168,7 +253,8 @@ async def main():
     global SLOTS
     SLOTS = asyncio.Semaphore(MAX_CONNECTIONS)
     server = await asyncio.start_server(handle, LISTEN, PORT, limit=8192)
-    log("listening", LISTEN, PORT, "allow:", " ".join(ALLOW) or "(nothing)")
+    log("listening", LISTEN, PORT, "allow:", " ".join(ALLOW) or "(nothing)",
+        "dns:", " ".join(DNS_SERVERS) or "(system)")
     async with server:
         await server.serve_forever()
 

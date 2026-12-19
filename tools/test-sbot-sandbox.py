@@ -16,7 +16,9 @@ import importlib.util
 import json
 import os
 import socket
+import struct
 import subprocess
+import threading
 import tempfile
 from pathlib import Path
 
@@ -49,6 +51,50 @@ for ip in ["127.0.0.1", "10.1.2.3", "192.168.1.5", "172.16.0.1", "169.254.1.1", 
     check(f"{ip} bị chặn", not P.public(ip))
 check("8.8.8.8 được", P.public("8.8.8.8") and P.public("2606:4700::1111"))
 
+
+print("\n[2b] Tự hỏi DNS (máy chủ DNS giả trên 127.0.0.1)")
+
+
+def fake_dns(answers, rcode=0, wrong_id=False):
+    # Máy chủ DNS giả: trả các bản ghi A/AAAA trong answers (tên nén 0xC00C).
+    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv.bind(("127.0.0.1", 0))
+
+    def serve():
+        for _ in range(2):
+            try:
+                srv.settimeout(5)
+                q, addr = srv.recvfrom(512)
+            except OSError:
+                return
+            qid, = struct.unpack(">H", q[:2])
+            qtype, = struct.unpack(">H", q[-4:-2])
+            rr = [a for a in answers if (":" in a) == (qtype == 28)]
+            body = q[12:]
+            for a in rr:
+                fam, t = (socket.AF_INET6, 28) if ":" in a else (socket.AF_INET, 1)
+                data = socket.inet_pton(fam, a)
+                body += struct.pack(">HHHIH", 0xC00C, t, 1, 60, len(data)) + data
+            hdr = struct.pack(">HHHHHH", qid ^ (1 if wrong_id else 0), 0x8180 | rcode, 1, len(rr), 0, 0)
+            srv.sendto(hdr + body, addr)
+        srv.close()
+    threading.Thread(target=serve, daemon=True).start()
+    return srv.getsockname()[1]
+
+
+P.DNS_PORT = fake_dns(["151.101.0.223", "2a04:4e42::223"])
+check("hỏi A", P.dns_query("127.0.0.1", "pypi.org", 1) == ["151.101.0.223"])
+check("hỏi AAAA", P.dns_query("127.0.0.1", "pypi.org", 28) == ["2a04:4e42::223"])
+P.DNS_PORT = fake_dns(["1.2.3.4"], rcode=3)
+check("NXDOMAIN → rỗng", P.dns_query("127.0.0.1", "nope.test", 1) == [])
+P.DNS_PORT = fake_dns(["1.2.3.4"], wrong_id=True)
+check("sai mã hỏi → rỗng", P.dns_query("127.0.0.1", "pypi.org", 1) == [])
+check("tên hỏng → rỗng", P.dns_query("127.0.0.1", "a..b", 1) == [])
+P.DNS_PORT = fake_dns(["151.101.0.223"])
+P.DNS_SERVERS = ["127.0.0.1"]
+check("resolve dùng SAMHIE_DNS trước", asyncio.run(P.resolve("pypi.org", 443)) == ["151.101.0.223"])
+P.DNS_SERVERS = []
+check("đọc SAMHIE_DNS", P.parse_dns("192.168.1.1 rác 2001:4860:4860::8888") == ["192.168.1.1", "2001:4860:4860::8888"])
 
 print("\n[3] Proxy chạy thật trên 127.0.0.1")
 
@@ -180,6 +226,7 @@ sys.exit(0)
     check("bỏ capability, giới hạn RAM/CPU", all(x in box for x in ["--cap-drop", "--memory", "--cpus", "--pids-limit"])
           and "no-new-privileges" in box)
     check("không tắt SELinux", not any("label=disable" in x or "label:disable" in x for c in runs for x in c))
+    check("proxy nhận máy chủ DNS (biến SAMHIE_DNS)", any(x.startswith("SAMHIE_DNS=") for x in proxy))
     check("proxy nhận danh sách mặc định", any(x.startswith("SAMHIE_ALLOW=") and "pypi.org" in x for x in proxy))
     allow_file = tmp / "home/.config/samhie/sandbox-allowed-domains"
     check("chép danh sách cho người dùng sửa", allow_file.exists())

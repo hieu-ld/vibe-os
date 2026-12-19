@@ -19,6 +19,7 @@ var HELP = "Commands:\n" +
     "/memory remove N: remove note number N\n" +
     "/compact: summarize the older part of this chat now to free up memory\n" +
     "/sandbox: show S-bot's sandbox and the sites it may reach\n" +
+    "/sandbox check: test the sandbox's internet (can take a minute)\n" +
     "/sandbox reset: erase the sandbox and start it fresh\n" +
     "/help: this list";
 
@@ -43,6 +44,8 @@ function parseCommand( text ) {
             return { cmd: "sandbox", action: "status" };
         if ( parts.length === 2 && parts[ 1 ].toLowerCase() === "reset" )
             return { cmd: "sandbox", action: "reset" };
+        if ( parts.length === 2 && parts[ 1 ].toLowerCase() === "check" )
+            return { cmd: "sandbox", action: "check" };
         return { cmd: "help" };
     }
     if ( cmd === "memory" ) {

@@ -10,8 +10,9 @@
 #   assistant tool TÊN JSON  công cụ cho model: read_journal, failed_services,
 #                            find_files (CHỈ ĐỌC máy thật) và run_in_sandbox
 #                            (chạy lệnh trong hộp cát, xem "Hộp cát")
-#   assistant sandbox status|stop|reset
-#                            hộp cát: trạng thái, dừng lệnh đang chạy, xoá làm lại
+#   assistant sandbox status|check|stop|reset
+#                            hộp cát: trạng thái, chẩn đoán mạng, dừng lệnh
+#                            đang chạy, xoá làm lại
 #   assistant chat …         lưu / liệt kê / mở lại phiên chat đã mã hoá
 #                            (xem phần "Phiên chat" bên dưới)
 #   assistant memory show|add|remove N
@@ -348,6 +349,19 @@ sandbox_allow() {
         sort -u | tr '\n' ' ' | sed 's/ $//'
 }
 
+# Máy chủ DNS thật của máy (cho proxy, xem proxy.py phần DNS): systemd-resolved
+# ghi danh sách thật ở /run/systemd/resolve/resolv.conf; /etc/resolv.conf chỉ
+# có 127.0.0.53, không dùng được từ container. Bỏ địa chỉ loopback.
+sandbox_dns() {
+    local f
+    for f in /run/systemd/resolve/resolv.conf /etc/resolv.conf; do
+        [ -r "$f" ] || continue
+        awk '$1 == "nameserver" && $2 !~ /^(127\.|::1$|0\.)/ && $2 !~ /%/ { print $2 }' "$f" |
+            grep -E '^[0-9a-fA-F.:]+$' | head -n 3 | tr '\n' ' ' | sed 's/ $//'
+        return
+    done
+}
+
 # Nhãn trên container = thứ nó được tạo từ đó; khác thì tạo lại.
 sandbox_label() { podman inspect -f '{{index .Config.Labels "samhie.sandbox"}}' "$1" 2>/dev/null; }
 
@@ -367,15 +381,17 @@ sandbox_ensure() {
     fi
     podman network exists "$SNET" || podman network create --internal "$SNET" >/dev/null || {
         echo "The sandbox network could not be created."; return 1; }
+    local dns
     allow=$(sandbox_allow)
-    want="$img $(printf '%s' "$allow" | sha256sum | cut -c1-12)"
+    dns=$(sandbox_dns)
+    want="$img $(printf '%s|%s' "$allow" "$dns" | sha256sum | cut -c1-12)"
     if [ "$(sandbox_label "$SPROXY")" != "$want" ]; then
         podman rm -f "$SPROXY" >/dev/null 2>&1
         podman run -d --name "$SPROXY" --label "samhie.sandbox=$want" \
             --network podman --network "$SNET" \
             --read-only --cap-drop all --security-opt no-new-privileges --user 65534:65534 \
             --memory 256m --pids-limit 64 \
-            -e SAMHIE_ALLOW="$allow" \
+            -e SAMHIE_ALLOW="$allow" -e SAMHIE_DNS="$dns" \
             "$img" python3 -I /usr/local/libexec/samhie-sandbox-proxy.py >/dev/null ||
             { echo "The sandbox proxy could not start."; return 1; }
     elif ! sandbox_running "$SPROXY"; then
@@ -425,6 +441,28 @@ sandbox() {
             echo "allowed sites: $(sandbox_allow)"
             echo "edit the list: $allow_file"
             echo ok ;;
+        check)
+            # Chẩn đoán (/sandbox check trong khung chat, hoặc chạy tay):
+            # dựng nếu chưa có, thử tải pypi.org TỪ TRONG hộp cát qua proxy,
+            # in mấy dòng cuối log của proxy.
+            local out
+            out=$(sandbox_ensure) || { echo "$out"; echo ok; return; }
+            echo "dns given to the proxy: $(sandbox_dns)"
+            echo "test from inside the sandbox:"
+            timeout 60 podman exec "$SBOX" python3 -c 'import urllib.request
+try:
+    r = urllib.request.urlopen("https://pypi.org/simple/pip/", timeout=20)
+    print("  https://pypi.org ->", r.status)
+except Exception as e:
+    print("  https://pypi.org failed:", e)
+try:
+    urllib.request.urlopen("https://example.com/", timeout=20)
+    print("  https://example.com was NOT blocked (check the allowed list)")
+except Exception as e:
+    print("  https://example.com blocked as expected")' 2>&1 | clip 20
+            echo "proxy log (last lines):"
+            podman logs --tail 8 "$SPROXY" 2>&1 | sed 's/^/  /' | clip 10
+            echo ok ;;
         stop)
             # Bấm Stop: giết mọi tiến trình trong hộp cát trừ PID 1 (sleep).
             podman exec "$SBOX" sh -c 'kill -9 -1' >/dev/null 2>&1
@@ -432,7 +470,7 @@ sandbox() {
         reset)
             podman rm -f "$SBOX" >/dev/null 2>&1
             echo ok ;;
-        *) echo "error: usage: assistant sandbox status|stop|reset"; exit 2 ;;
+        *) echo "error: usage: assistant sandbox status|check|stop|reset"; exit 2 ;;
     esac
 }
 

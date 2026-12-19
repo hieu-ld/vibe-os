@@ -12,10 +12,12 @@
 // qua `assistant tool …`, kết quả đưa lại cho model (tối đa 4 vòng một câu
 // hỏi). Không có công cụ nào sửa, xoá hay chạy lệnh.
 //
-// Lịch sử chỉ nằm trong bộ nhớ: đóng/mở khung vẫn còn, nút "New chat" hoặc
-// đăng xuất là mất — không ghi ra đĩa. Chat dài thì chỉ phần gần đây được gửi
-// cho model (cắt ngữ cảnh, xem context.js); thanh nhỏ trên ô nhập cho biết
-// đã dùng bao nhiêu trong 32k.
+// Lịch sử: sau mỗi câu trả lời, cả phiên được lưu ra đĩa ĐÃ MÃ HOÁ bằng mật
+// khẩu của người dùng (`assistant chat save`, giữ 5 phiên). Mật khẩu hỏi một
+// lần mỗi lần đăng nhập, chỉ nằm trong bộ nhớ của khung; /lock quên nó. Lệnh
+// "/" (sessions.js): /clear, /resume, /resume N, /lock, /help — không gửi
+// cho model. Chat dài thì chỉ phần gần đây được gửi cho model (cắt ngữ cảnh,
+// xem context.js); thanh nhỏ trên ô nhập cho biết đã dùng bao nhiêu trong 32k.
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -24,6 +26,7 @@ import ".."
 import "../bar"
 import "../colors.js" as Colors
 import "context.js" as Context
+import "sessions.js" as Sessions
 
 PanelWindow {
     id: root
@@ -240,7 +243,8 @@ PanelWindow {
 
     // Tin nhắn hiện trên màn hình: role "user" | "assistant" | "note" (dòng
     // nhỏ "Read the system log" khi model dùng công cụ) | "info" (dòng nhỏ
-    // khi khung bỏ bớt tin cũ cho vừa ngữ cảnh).
+    // khi khung bỏ bớt tin cũ cho vừa ngữ cảnh) | "cmd" (kết quả lệnh "/",
+    // không nằm trong history, không gửi model).
     ListModel { id: chat }
 
     // ── Ngữ cảnh ───────────────────────────────────────────────────────────
@@ -273,6 +277,12 @@ PanelWindow {
         if (q === "" || busy || server !== "ready")
             return
         lastError = ""
+        if (Sessions.isCommand(q)) {
+            command(Sessions.parseCommand(q))
+            return
+        }
+        if (session === "")
+            session = Sessions.newName(new Date())
         chat.append({ role: "user", text: q })
         history = history.concat([{ role: "user", content: q }])
         toolRounds = 0
@@ -280,24 +290,272 @@ PanelWindow {
         request(false)
     }
 
+    // Nút "New chat" và /clear: phiên đang mở được lưu (hoặc chờ mật khẩu),
+    // rồi mở phiên mới trống.
     function newChat() {
         stopAnswer()
+        // Câu trả lời đang về của phiên cũ (curl bị dừng) về muộn thì bỏ.
+        chatGen++
+        phase = ""
+        saveNow()
+        resetChat()
+    }
+    function resetChat() {
         chat.clear()
         history = []
+        session = ""
         lastError = ""
         trim = { start: 0, shrink: 0 }
         ctxUsed = 0
     }
 
+    // ── Phiên đã lưu và lệnh "/" ────────────────────────────────────────────
+    // Phiên đang mở: tên file (yyyyMMdd-HHmmss); "" khi chưa có câu hỏi nào.
+    property string session: ""
+    // Mật khẩu của các phiên đã lưu, chỉ trong bộ nhớ. "" = đang khoá.
+    property string pass: ""
+    readonly property bool unlocked: pass !== ""
+    // "" (chưa hỏi script) | "new" (chưa đặt mật khẩu) | "set"
+    property string passState: ""
+    // Ô mật khẩu đang mở vì việc gì: "" (đóng) | "save" | "list" | "load:N"
+    property string passFor: ""
+    property string passError: ""
+    // Bấm "Not now" khi được hỏi để lưu → không hỏi lại tới khi tự /resume.
+    property bool saveDeclined: false
+    // Phiên chờ lưu vì đang khoá: tên → JSONL. Chỉ trong bộ nhớ.
+    property var unsaved: ({})
+    // Danh sách /resume vừa hiện (số người dùng thấy → tên file).
+    property var lastList: []
+
+    // Sau mỗi câu trả lời (phase về ""): lưu cả phiên. callLater: chờ hàm
+    // đang chạy ghi nốt câu trả lời vào history rồi mới lưu.
+    onPhaseChanged: if (phase === "") Qt.callLater(root.saveNow)
+
+    function saveNow() {
+        if (session === "" || history.length === 0)
+            return
+        const u = Object.assign({}, unsaved)
+        u[session] = Sessions.toJsonl(history)
+        unsaved = u
+        flushSaves()
+    }
+    function flushSaves() {
+        const names = Object.keys(unsaved)
+        if (names.length === 0)
+            return
+        if (!unlocked) {
+            if (!saveDeclined && passFor === "")
+                askPass("save")
+            return
+        }
+        for (const n of names)
+            store("save", ["save", n], pass + "\n" + unsaved[n], n)
+        unsaved = ({})
+    }
+
+    function command(c) {
+        if (c.cmd === "clear")
+            newChat()
+        else if (c.cmd === "lock") {
+            saveNow()  // việc lưu đã xếp hàng giữ mật khẩu riêng, vẫn chạy xong
+            pass = ""
+            lastList = []
+            passFor = ""
+            say("Saved chats are locked. S-bot will ask for your password again.")
+        } else if (c.cmd === "resume" && c.n === 0)
+            listChats()
+        else if (c.cmd === "resume")
+            resumeChat(c.n)
+        else
+            say(Sessions.HELP)
+    }
+    function say(text) {
+        chat.append({ role: "cmd", text: text })
+    }
+
+    function askPass(what) {
+        passFor = what
+        passError = ""
+        if (passState === "")
+            store("state", ["state"], "", "")
+    }
+    function submitPass(pw, pw2) {
+        if (pw === "")
+            return
+        if (passState === "new" && pw !== pw2) {
+            passError = "The two passwords don't match."
+            return
+        }
+        passError = ""
+        store("unlock", ["unlock"], pw + "\n", pw)
+    }
+    function declinePass() {
+        if (passFor === "save")
+            saveDeclined = true
+        passFor = ""
+    }
+    // Vừa mở khoá: làm tiếp việc đã hỏi mật khẩu, và lưu những gì đang chờ.
+    function afterUnlock(what) {
+        saveDeclined = false
+        flushSaves()
+        if (what === "list")
+            listChats()
+        else if (what.startsWith("load:"))
+            resumeChat(parseInt(what.slice(5), 10))
+    }
+
+    function listChats() {
+        if (!unlocked)
+            askPass("list")
+        else
+            store("list", ["list"], pass + "\n", "")
+    }
+    function resumeChat(n) {
+        if (!unlocked)
+            askPass("load:" + n)
+        else if (lastList.length >= n)
+            store("load", ["load", lastList[n - 1].name], pass + "\n", lastList[n - 1].name)
+        else  // chưa /resume để xem danh sách: lấy danh sách rồi mở số n
+            store("list", ["list"], pass + "\n", String(n))
+    }
+    function openLoaded(name, lines) {
+        const msgs = Sessions.fromJsonl(lines)
+        if (msgs.length === 0) {
+            say("That saved chat is empty or damaged.")
+            return
+        }
+        if (busy) {
+            say("Stop the current answer first, then try again.")
+            return
+        }
+        // Phiên đang mở được lưu trước (nếu có gì mới), rồi thay bằng phiên cũ.
+        if (session !== name)
+            saveNow()
+        chatGen++
+        resetChat()
+        history = msgs
+        session = name
+        for (const it of Sessions.screenItems(msgs, toolNotes))
+            chat.append(it)
+        // Lưu lại ngay: phiên vừa mở thành "mới nhất", không bị xoá khi lưu
+        // phiên khác (chỉ giữ 5).
+        saveNow()
+    }
+
+    // Việc với file phiên chạy lần lượt qua `assistant chat …`: mật khẩu và
+    // nội dung qua stdin. Dòng cuối stdout là trạng thái (ok | wrong | error: …).
+    property var jobs: []
+    property bool storeBusy: false
+    property int storeRun: 0
+    function store(kind, args, input, extra) {
+        jobs = jobs.concat([{ kind: kind, args: args, input: input, extra: extra }])
+        if (!storeBusy)
+            nextJob()
+    }
+    function nextJob() {
+        if (jobs.length === 0) {
+            storeBusy = false
+            return
+        }
+        storeBusy = true
+        storeProc.run = ++storeRun
+        storeProc.stdinText = jobs[0].input
+        storeProc.command = [root.helper, "chat"].concat(jobs[0].args)
+        storeProc.running = true
+        storeTimeout.restart()
+    }
+    function jobDone(run, text) {
+        if (run !== storeRun || jobs.length === 0)
+            return
+        storeRun++
+        storeTimeout.stop()
+        storeProc.stdinText = ""  // có mật khẩu: không giữ lâu hơn cần
+        const j = jobs[0]
+        jobs = jobs.slice(1)
+        const lines = text.replace(/\n+$/, "").split("\n")
+        const status = lines.pop() ?? ""
+        onJob(j, status, lines)
+        nextJob()
+    }
+    function onJob(j, status, lines) {
+        if (j.kind === "state") {
+            passState = status === "set" ? "set" : "new"
+        } else if (j.kind === "unlock") {
+            if (status === "ok") {
+                pass = j.extra
+                passState = "set"
+                const what = passFor
+                passFor = ""
+                afterUnlock(what)
+            } else
+                passError = status === "wrong" ? "Wrong password." : "Couldn't check the password (" + status + ")."
+        } else if (j.kind === "save") {
+            if (status === "wrong") {
+                // Mật khẩu không còn khớp (check.gpg đổi?): giữ lại, hỏi lại.
+                const u = Object.assign({}, unsaved)
+                u[j.extra] = j.input.slice(j.input.indexOf("\n") + 1)
+                unsaved = u
+                pass = ""
+                if (passFor === "")
+                    askPass("save")
+            } else if (status !== "ok")
+                lastError = "Couldn't save this chat (" + status + ")."
+        } else if (j.kind === "list" || j.kind === "load") {
+            if (status === "wrong") {
+                pass = ""
+                say("Wrong password for saved chats.")
+            } else if (status !== "ok")
+                say("Couldn't read saved chats (" + status + ").")
+            else if (j.kind === "load")
+                openLoaded(j.extra, lines)
+            else {
+                lastList = Sessions.parseList(lines)
+                const n = parseInt(j.extra, 10)
+                if (n > 0 && lastList.length >= n)
+                    store("load", ["load", lastList[n - 1].name], pass + "\n", lastList[n - 1].name)
+                else if (n > 0)
+                    say("There is no saved chat number " + n + ".")
+                else
+                    say(Sessions.formatList(lastList, session))
+            }
+        }
+    }
+    Process {
+        id: storeProc
+        property int run
+        // Không đặt tên `input`: trùng id ô nhập (TextEdit) bên dưới.
+        property string stdinText
+        stdinEnabled: true
+        onStarted: {
+            write(stdinText)
+            stdinEnabled = false
+        }
+        onExited: stdinEnabled = true
+        stdout: StdioCollector {
+            onStreamFinished: root.jobDone(storeProc.run, text)
+        }
+    }
+    // gpg treo (không có thì không nên): sau 60 s bỏ việc đó.
+    Timer {
+        id: storeTimeout
+        interval: 60000
+        onTriggered: {
+            const run = storeProc.run
+            if (storeProc.running)
+                storeProc.signal(9)
+            root.jobDone(run, "error: timed out")
+        }
+    }
+
     // Chép cả cuộc trò chuyện (chữ thường) vào clipboard để dán cho người
-    // khác xem — lịch sử vẫn KHÔNG ghi ra đĩa, chỉ chép khi bấm. Qua stdin
-    // của wl-copy: một đối số dòng lệnh tối đa 128 KiB.
+    // khác xem — chỉ chép khi bấm (phiên lưu trên đĩa thì luôn mã hoá). Qua
+    // stdin của wl-copy: một đối số dòng lệnh tối đa 128 KiB.
     function copyChat() {
         const lines = []
         for (let i = 0; i < chat.count; i++) {
             const m = chat.get(i)
             lines.push(m.role === "user" ? "You: " + m.text
-                : m.role === "note" || m.role === "info" ? "(" + m.text + ")"
+                : m.role === "note" || m.role === "info" || m.role === "cmd" ? "(" + m.text + ")"
                 : "S-bot: " + m.text)
         }
         copyProc.body = lines.join("\n\n") + "\n"
@@ -338,6 +596,9 @@ PanelWindow {
     property string answer: ""
     property var calls: []
     property string finish: ""
+    // Tăng khi đổi phiên (New chat, /resume N): câu trả lời của phiên cũ về
+    // muộn thì bỏ, không lẫn vào history của phiên mới.
+    property int chatGen: 0
 
     // force: máy chủ vừa báo vượt ngữ cảnh → bỏ thêm ít nhất một lượt.
     function request(force) {
@@ -354,6 +615,7 @@ PanelWindow {
         trim = { start: p.start, shrink: p.shrink }
         const system = systemPrompt + identity + (p.start > 0 ? trimNote : "")
         sentChars = fixed + JSON.stringify(p.messages).length
+        chatProc.gen = chatGen
         chatProc.body = JSON.stringify({
             messages: [{ role: "system", content: system }].concat(p.messages),
             tools: tools,
@@ -374,6 +636,7 @@ PanelWindow {
     Process {
         id: chatProc
         property string body: ""
+        property int gen: 0
         command: ["curl", "-sSN", "--fail-with-body", "-H", "@" + root.header,
                   "-H", "Content-Type: application/json", "--data-binary", "@-",
                   root.endpoint + "/v1/chat/completions"]
@@ -386,7 +649,8 @@ PanelWindow {
         stderr: StdioCollector { id: chatErr }
         onExited: code => {
             stdinEnabled = true
-            root.onAnswerDone(code)
+            if (gen === root.chatGen)
+                root.onAnswerDone(code)
         }
     }
 
@@ -811,7 +1075,7 @@ PanelWindow {
             y: head.y + head.height + 10
             width: parent.width - 24
             // Chừa một dòng trên ô nhập khi có lỗi hoặc thanh đo.
-            height: (errorLine.visible || meter.visible ? composer.y - 24 : composer.y) - y - 10
+            height: (errorLine.visible || meter.visible ? card.footY - 24 : card.footY) - y - 10
             clip: true
             spacing: 10
             boundsBehavior: Flickable.StopAtBounds
@@ -843,6 +1107,7 @@ PanelWindow {
                 width: list.width
                 height: role === "user" ? bubble.height
                       : role === "note" || role === "info" ? note.height
+                      : role === "cmd" ? cmdText.height
                       : reply.height
 
                 // Câu hỏi: bong bóng bên phải.
@@ -890,6 +1155,22 @@ PanelWindow {
                         font.weight: Colors.fonts.uiWeight
                         font.pixelSize: 20
                     }
+                }
+
+                // Kết quả lệnh "/": chữ thường, nhỏ, nhạt.
+                Text {
+                    id: cmdText
+                    visible: msg.role === "cmd"
+                    width: parent.width
+                    height: visible ? implicitHeight : 0
+                    text: msg.text
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    color: Theme.c.textMuted
+                    font.family: Colors.fonts.ui
+                    font.weight: Colors.fonts.uiWeight
+                    font.pixelSize: 20
+                    lineHeight: 0.85
                 }
 
                 // Câu trả lời: đoạn chữ + khối lệnh.
@@ -997,9 +1278,12 @@ PanelWindow {
         }
 
         // ── Ô nhập ───────────────────────────────────────────────────────
+        // Đáy vùng tin nhắn: ô mật khẩu khi đang hỏi, không thì ô nhập.
+        readonly property real footY: passPanel.visible ? passPanel.y : composer.y
+
         Rectangle {
             id: composer
-            visible: !setup.visible
+            visible: !setup.visible && !passPanel.visible
             x: 12
             width: parent.width - 24
             height: Math.min(140, Math.max(44, input.contentHeight + 20))
@@ -1087,7 +1371,7 @@ PanelWindow {
             x: 16
             width: meter.visible ? meter.x - x - 8 : parent.width - 32
             elide: Text.ElideRight
-            y: composer.y - height - 2
+            y: card.footY - height - 2
             text: root.lastError
             textFormat: Text.PlainText
             color: Theme.c.danger
@@ -1103,7 +1387,7 @@ PanelWindow {
             visible: root.ctxUsed > 0 && !setup.visible
             anchors.right: parent.right
             anchors.rightMargin: 16
-            y: composer.y - height - 4
+            y: card.footY - height - 4
             spacing: 6
             Rectangle {
                 anchors.verticalCenter: parent.verticalCenter
@@ -1126,6 +1410,175 @@ PanelWindow {
                 font.weight: Colors.fonts.uiWeight
                 font.pixelSize: 18
             }
+        }
+
+        // Hỏi mật khẩu của các phiên đã lưu: một lần mỗi lần đăng nhập (sau
+        // câu trả lời đầu, hoặc khi /resume). Lần đầu thì đặt mật khẩu, gõ
+        // hai lần, kèm cảnh báo quên là mất.
+        Rectangle {
+            id: passPanel
+            visible: root.passFor !== "" && root.passState !== "" && !setup.visible
+            x: 12
+            width: parent.width - 24
+            height: passCol.implicitHeight + 24
+            y: parent.height - height - 12
+            radius: 10
+            color: Theme.c.subSecondary
+
+            onVisibleChanged: {
+                pass1.field.text = ""
+                pass2.field.text = ""
+                if (visible)
+                    pass1.field.forceActiveFocus()
+                else
+                    input.forceActiveFocus()
+            }
+            function submit() {
+                root.submitPass(pass1.field.text, pass2.field.text)
+                if (root.passError === "")
+                    pass1.field.text = pass2.field.text = ""
+            }
+            function decline() {
+                pass1.field.text = pass2.field.text = ""
+                root.declinePass()
+            }
+
+            Column {
+                id: passCol
+                x: 12
+                y: 12
+                width: parent.width - 24
+                spacing: 8
+
+                Text {
+                    width: parent.width
+                    wrapMode: Text.Wrap
+                    text: root.passState === "new"
+                        ? "Choose a password to save your chats. They are stored encrypted on this computer. If you forget the password, old chats can't be opened."
+                        : "Enter your password to save and open your chats."
+                    color: Theme.c.text
+                    font.family: Colors.fonts.ui
+                    font.weight: Colors.fonts.uiWeight
+                    font.pixelSize: 22
+                    lineHeight: 0.85
+                }
+                PassField {
+                    id: pass1
+                    Text {
+                        x: 10
+                        anchors.verticalCenter: parent.verticalCenter
+                        visible: pass1.field.text === ""
+                        text: root.passState === "new" ? "New password" : "Password"
+                        color: Theme.c.textMuted
+                        font.family: Colors.fonts.ui
+                        font.weight: Colors.fonts.uiWeight
+                        font.pixelSize: 20
+                    }
+                }
+                PassField {
+                    id: pass2
+                    visible: root.passState === "new"
+                    Text {
+                        x: 10
+                        anchors.verticalCenter: parent.verticalCenter
+                        visible: pass2.field.text === ""
+                        text: "Type it again"
+                        color: Theme.c.textMuted
+                        font.family: Colors.fonts.ui
+                        font.weight: Colors.fonts.uiWeight
+                        font.pixelSize: 20
+                    }
+                }
+                Text {
+                    visible: root.passError !== ""
+                    width: parent.width
+                    wrapMode: Text.Wrap
+                    text: root.passError
+                    textFormat: Text.PlainText
+                    color: Theme.c.danger
+                    font.family: Colors.fonts.ui
+                    font.weight: Colors.fonts.uiWeight
+                    font.pixelSize: 20
+                }
+                Row {
+                    anchors.right: parent.right
+                    spacing: 8
+                    Repeater {
+                        model: [
+                            { label: "Not now", primary: false },
+                            { label: root.passState === "new" ? "Set password" : "Unlock", primary: true }
+                        ]
+                        delegate: Rectangle {
+                            required property var modelData
+                            width: btnText.implicitWidth + 24
+                            height: 32
+                            radius: 8
+                            color: modelData.primary
+                                ? (btnHover.hovered ? Qt.lighter(Theme.c.accent, 1.1) : Theme.c.accent)
+                                : (btnHover.hovered ? Qt.alpha(Theme.c.text, 0.12) : "transparent")
+                            Text {
+                                id: btnText
+                                anchors.centerIn: parent
+                                text: modelData.label
+                                color: modelData.primary ? Theme.c.onAccent : Theme.c.text
+                                font.family: Colors.fonts.ui
+                                font.weight: Colors.fonts.uiWeight
+                                font.pixelSize: 22
+                            }
+                            HoverHandler { id: btnHover }
+                            TapHandler { onTapped: modelData.primary ? passPanel.submit() : passPanel.decline() }
+                        }
+                    }
+                }
+            }
+
+            // Enter (onAccepted của ô): mở khoá, hoặc sang ô thứ hai khi đặt
+            // mật khẩu. Esc: Not now.
+            Connections {
+                target: pass1
+                function onAccepted() {
+                    if (root.passState === "new")
+                        pass2.field.forceActiveFocus()
+                    else
+                        passPanel.submit()
+                }
+            }
+            Connections {
+                target: pass2
+                function onAccepted() { passPanel.submit() }
+            }
+            Keys.onPressed: event => {
+                if (event.key === Qt.Key_Escape) {
+                    decline()
+                    event.accepted = true
+                }
+            }
+        }
+    }
+
+    // ── Ô mật khẩu (thay ô nhập khi đang hỏi) ────────────────────────────────
+    // Đặt ngoài card cho gọn; vị trí theo card.
+    component PassField: Rectangle {
+        property alias field: f
+        signal accepted()
+        width: parent ? parent.width : 0
+        height: 40
+        radius: 8
+        color: Theme.c.card
+        TextInput {
+            id: f
+            x: 10
+            width: parent.width - 20
+            anchors.verticalCenter: parent.verticalCenter
+            echoMode: TextInput.Password
+            inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase
+            color: Theme.c.text
+            selectionColor: Theme.c.selection
+            selectedTextColor: Theme.c.onSelection
+            font.family: Colors.fonts.mono
+            font.pixelSize: 16
+            clip: true
+            onAccepted: parent.accepted()
         }
     }
 

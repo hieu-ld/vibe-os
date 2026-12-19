@@ -9,6 +9,8 @@
 #   assistant pull           tải model
 #   assistant tool TÊN JSON  công cụ CHỈ ĐỌC cho model: read_journal,
 #                            failed_services, find_files
+#   assistant chat …         lưu / liệt kê / mở lại phiên chat đã mã hoá
+#                            (xem phần "Phiên chat" bên dưới)
 #
 # Khoá API: llama-server trả CORS bằng chính Origin gửi tới, không khoá thì
 # trang web nào trong trình duyệt cũng gọi được model (đo 2026-10-26). Khoá
@@ -129,6 +131,122 @@ tool_find_files() {
     echo "(end of results, at most 50)"
 }
 
+# ── Phiên chat (bước 2 của "Kế hoạch lệnh chat cho S-bot", 2026-12-19) ────
+# Mỗi phiên là $chats/<yyyyMMdd-HHmmss>.jsonl.gpg: các tin của history (cả
+# lời gọi và kết quả công cụ), mỗi tin một dòng JSON, mã hoá bằng mật khẩu
+# của người dùng (gpg --symmetric, AES-256). Trên đĩa không có bản chữ
+# thường; tên phiên (câu hỏi đầu) cũng nằm trong file mã hoá. Giữ 5 phiên
+# sửa gần nhất, cũ hơn thì xoá.
+#
+# Mật khẩu: khung chat đưa vào stdin, dòng ĐẦU (sau đó là dữ liệu, nếu có),
+# không bao giờ qua đối số dòng lệnh (lộ trong danh sách tiến trình). Script
+# đưa nó cho gpg qua fd 3 bằng printf — lệnh có sẵn của bash, không tạo tiến
+# trình mới nên cũng không có argv. --no-symkey-cache: gpg-agent không nhớ
+# mật khẩu, nên /lock trong khung chat là khoá thật.
+#
+# check.gpg: chữ "samhie" mã hoá bằng mật khẩu, tạo lần đầu đặt mật khẩu —
+# để báo sai mật khẩu ngay, và để mọi phiên dùng chung một mật khẩu.
+#
+# Dòng cuối stdout luôn là trạng thái: ok | wrong (sai mật khẩu) | error: …
+# Khung chat đọc dòng đó (không dựa vào mã thoát).
+chats=$state/chats
+
+gpg_() {
+    gpg --homedir "$state/gnupg" --batch --quiet --no-tty --pinentry-mode loopback \
+        --no-symkey-cache --passphrase-fd 3 "$@"
+}
+
+chat_init() {
+    mkdir -p -m 0700 "$state" "$state/gnupg" "$chats"
+    umask 077
+}
+
+# Đọc mật khẩu (dòng đầu stdin). read của bash đọc từng byte trên pipe nên
+# phần còn lại của stdin vẫn nguyên cho gpg.
+read_pass() {
+    IFS= read -r pass || pass=
+    [ -n "$pass" ] || { echo "error: no password"; exit 1; }
+}
+
+# Mật khẩu khớp check.gpg không. Chưa có check.gpg = chưa đặt mật khẩu.
+pass_ok() {
+    gpg_ -d "$chats/check.gpg" 3< <(printf '%s\n' "$pass") 2>/dev/null | grep -qx samhie
+}
+
+chat_name_ok() { [[ ${1:-} =~ ^[0-9]{8}-[0-9]{6}$ ]]; }
+
+# Phiên, mới sửa trước. Tên đã kiểm bằng chat_name_ok khi ghi nên không có
+# khoảng trắng hay ký tự lạ.
+chat_files() { ls -1t -- "$chats"/*.jsonl.gpg 2>/dev/null; }
+
+chat() {
+    chat_init
+    case "${1:-}" in
+        state)
+            # new = chưa đặt mật khẩu (khung chat hỏi hai lần và cảnh báo).
+            [ -s "$chats/check.gpg" ] && echo set || echo new ;;
+        unlock)
+            read_pass
+            if [ -s "$chats/check.gpg" ]; then
+                pass_ok && echo ok || echo wrong
+            else
+                printf 'samhie\n' | gpg_ -c --cipher-algo AES256 --yes -o "$chats/.check.tmp" \
+                    3< <(printf '%s\n' "$pass") 2>/dev/null &&
+                    mv -f -- "$chats/.check.tmp" "$chats/check.gpg" && echo ok || echo "error: gpg failed"
+            fi ;;
+        save)
+            chat_name_ok "${2:-}" || { echo "error: bad name"; exit 1; }
+            read_pass
+            pass_ok || { echo wrong; exit 1; }
+            local tmp=$chats/.$2.tmp
+            # Ghi ra file tạm rồi đổi tên: máy tắt ngang không để lại phiên hỏng.
+            if gpg_ -c --cipher-algo AES256 --yes -o "$tmp" 3< <(printf '%s\n' "$pass") 2>/dev/null; then
+                mv -f -- "$tmp" "$chats/$2.jsonl.gpg"
+                printf '%s\n' "$2" > "$chats/current"
+                # Giữ 5 phiên sửa gần nhất; phiên vừa lưu luôn được giữ (giờ máy
+                # bị lùi thì nó có thể không phải file "mới nhất").
+                local files
+                mapfile -t files < <(chat_files | grep -vxF -- "$chats/$2.jsonl.gpg")
+                [ "${#files[@]}" -gt 4 ] && rm -f -- "${files[@]:4}"
+                echo ok
+            else
+                rm -f -- "$tmp"
+                echo "error: gpg failed"
+            fi ;;
+        list)
+            # "số<TAB>tên<TAB>giờ sửa<TAB>câu hỏi đầu", mới sửa trước.
+            read_pass
+            pass_ok || { echo wrong; exit 1; }
+            local i=0 f
+            while IFS= read -r f; do
+                i=$((i + 1))
+                printf '%s\t%s\t%s\t' "$i" "$(basename "$f" .jsonl.gpg)" "$(date -r "$f" '+%Y-%m-%d %H:%M')"
+                gpg_ -d "$f" 3< <(printf '%s\n' "$pass") 2>/dev/null | python3 -I -c 'import json, sys
+title = "(empty)"
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except Exception:
+        continue
+    if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str):
+        title = " ".join(m["content"].split())[:60] or title
+        break
+print("".join(c for c in title if c.isprintable()))'
+            done < <(chat_files | head -n 5)
+            echo ok ;;
+        load)
+            chat_name_ok "${2:-}" || { echo "error: bad name"; exit 1; }
+            [ -s "$chats/$2.jsonl.gpg" ] || { echo "error: no such chat"; exit 1; }
+            read_pass
+            pass_ok || { echo wrong; exit 1; }
+            gpg_ -d "$chats/$2.jsonl.gpg" 3< <(printf '%s\n' "$pass") 2>/dev/null ||
+                { echo; echo "error: gpg failed"; exit 1; }
+            # Dòng trống phòng khi tin cuối thiếu "\n" — "ok" luôn nằm riêng.
+            echo; echo ok ;;
+        *) echo "error: usage: assistant chat state|unlock|save NAME|list|load NAME"; exit 2 ;;
+    esac
+}
+
 case "${1:-}" in
     serve) serve ;;
     status) status ;;
@@ -143,5 +261,6 @@ case "${1:-}" in
                 "tool_$2" "${3:-"{}"}" ;;
             *) echo "unknown tool: ${2:-}" ;;
         esac ;;
-    *) echo "usage: assistant serve|status|pull|key|tool NAME JSON" >&2; exit 2 ;;
+    chat) chat "${2:-}" "${3:-}" ;;
+    *) echo "usage: assistant serve|status|pull|key|tool NAME JSON|chat …" >&2; exit 2 ;;
 esac

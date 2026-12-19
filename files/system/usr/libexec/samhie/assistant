@@ -404,6 +404,7 @@ sandbox_ensure() {
             --network "$SNET" \
             --cap-drop all --security-opt no-new-privileges \
             --memory 2g --memory-swap 2g --cpus 2 --pids-limit 512 \
+            -v /var/mnt/storage/exception:/work:rw,Z \
             -e http_proxy="$p" -e https_proxy="$p" -e HTTP_PROXY="$p" -e HTTPS_PROXY="$p" \
             -e no_proxy=localhost,127.0.0.1 -e PIP_DISABLE_PIP_VERSION_CHECK=1 \
             "$img" sleep infinity >/dev/null ||

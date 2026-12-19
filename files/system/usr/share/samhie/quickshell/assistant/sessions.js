@@ -14,7 +14,14 @@ var HELP = "Commands:\n" +
     "/resume: list your last 5 saved chats\n" +
     "/resume N: open saved chat number N\n" +
     "/lock: lock saved chats (asks for your password again)\n" +
+    "/memory: show what S-bot remembers in every chat\n" +
+    "/memory add <note>: add a note (one line, at most 200 characters)\n" +
+    "/memory remove N: remove note number N\n" +
     "/help: this list";
+
+// Sổ ghi nhớ (bước 3): giới hạn giống script assistant.
+var MEMORY_LIMIT = 50;
+var MEMORY_WARN = 45;
 
 // Tin bắt đầu bằng "/" + chữ cái là lệnh cho khung chat. Đường dẫn như
 // "/etc/fstab là gì?" vẫn là câu hỏi cho model (có "/" thứ hai trong từ đầu).
@@ -22,11 +29,22 @@ function isCommand( text ) {
     return /^\/[A-Za-z]+(\s|$)/.test( text );
 }
 
-// → { cmd: "clear" | "resume" | "lock" | "help", n (với /resume N) }
+// → { cmd: "clear" | "resume" | "lock" | "memory" | "help", n (với /resume N
+// và /memory remove N), action ("show" | "add" | "remove"), text (/memory add) }
 // Lệnh lạ hay đối số sai → help.
 function parseCommand( text ) {
     var parts = text.trim().split( /\s+/ );
     var cmd = parts[ 0 ].slice( 1 ).toLowerCase();
+    if ( cmd === "memory" ) {
+        var sub = ( parts[ 1 ] || "" ).toLowerCase();
+        if ( parts.length === 1 )
+            return { cmd: "memory", action: "show" };
+        if ( sub === "add" )  // giữ nguyên chữ người dùng gõ sau "add"
+            return { cmd: "memory", action: "add", text: text.trim().replace( /^\S+\s+\S+\s*/, "" ) };
+        if ( sub === "remove" && parts.length === 3 && /^[0-9]{1,2}$/.test( parts[ 2 ] ) )
+            return { cmd: "memory", action: "remove", n: parseInt( parts[ 2 ], 10 ) };
+        return { cmd: "help" };
+    }
     if ( ( cmd === "clear" || cmd === "lock" || cmd === "help" ) && parts.length === 1 )
         return { cmd: cmd };
     if ( cmd === "resume" && parts.length === 1 )
@@ -120,4 +138,34 @@ function formatList( list, current ) {
                     ( list[ i ].name === current ? "  (open now)" : "" ) );
     lines.push( "Type /resume N to open one." );
     return lines.join( "\n" );
+}
+
+// /memory: sổ đánh số, kèm số dòng đã dùng.
+function formatMemory( lines ) {
+    if ( lines.length === 0 )
+        return "Memory is empty. Add a note with /memory add <note>.";
+    var out = [ "S-bot remembers this in every chat (" + lines.length + "/" + MEMORY_LIMIT + " lines):" ];
+    for ( var i = 0; i < lines.length; i++ )
+        out.push( ( i + 1 ) + ". " + lines[ i ] );
+    out.push( "Remove one with /memory remove N." );
+    return out.join( "\n" );
+}
+
+// Sau khi thêm một dòng (count = tổng mới): câu báo, có nhắc khi sắp đầy.
+function memoryAdded( count ) {
+    var t = "Saved to memory (" + count + "/" + MEMORY_LIMIT + " lines).";
+    if ( count >= MEMORY_WARN )
+        t += " It's nearly full: remove old notes with /memory remove N.";
+    return t;
+}
+var MEMORY_FULL = "Memory is full (50/50 lines). Remove a note first with /memory remove N.";
+
+// Phần nối sau system prompt. Rỗng khi sổ rỗng.
+function memoryBlock( intro, lines ) {
+    if ( lines.length === 0 )
+        return "";
+    var out = intro;
+    for ( var i = 0; i < lines.length; i++ )
+        out += "\n- " + lines[ i ];
+    return out;
 }

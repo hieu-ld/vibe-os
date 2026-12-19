@@ -11,6 +11,8 @@
 #                            failed_services, find_files
 #   assistant chat …         lưu / liệt kê / mở lại phiên chat đã mã hoá
 #                            (xem phần "Phiên chat" bên dưới)
+#   assistant memory show|add|remove N
+#                            sổ ghi nhớ memory.md (xem phần "Sổ ghi nhớ")
 #
 # Khoá API: llama-server trả CORS bằng chính Origin gửi tới, không khoá thì
 # trang web nào trong trình duyệt cũng gọi được model (đo 2026-10-26). Khoá
@@ -247,6 +249,65 @@ print("".join(c for c in title if c.isprintable()))'
     esac
 }
 
+# ── Sổ ghi nhớ (bước 3 của kế hoạch, 2026-12-19) ───────────────────────────
+# $state/memory.md: mỗi dòng một điều người dùng muốn S-bot nhớ, tối đa 50
+# dòng × 200 ký tự (~2.500 token, dưới 8% của 32k). Khung chat nối sổ vào
+# sau system prompt ở MỌI cuộc chat. KHÔNG mã hoá: cần nạp từ câu hỏi đầu,
+# trước khi người dùng nhập mật khẩu; vẫn nằm trong thư mục 0700.
+# Chỉ hai đường ghi: /memory add do người dùng gõ, và nút Save trên thẻ đề
+# nghị của S-bot (công cụ propose_memory tự nó không ghi gì).
+#   show         in từng dòng
+#   add          thêm dòng đọc từ stdin (gộp khoảng trắng, bỏ ký tự điều
+#                khiển); in tổng số dòng mới. Đủ 50 → "full".
+#   remove N     xoá dòng N, in lại dòng vừa xoá
+# Dòng cuối stdout là trạng thái như `assistant chat`: ok | full | error: …
+memory() {
+    mkdir -p -m 0700 "$state"
+    umask 077
+    python3 -I -c 'import os, sys
+path, cmd = sys.argv[1], sys.argv[2]
+LIMIT, WIDTH = 50, 200
+try:
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = [" ".join(l.split()) for l in f if l.strip()]
+except FileNotFoundError:
+    lines = []
+def save():
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("".join(l + "\n" for l in lines))
+    os.replace(tmp, path)
+if cmd == "show":
+    # Sửa tay quá giới hạn thì chỉ đưa phần trong giới hạn cho model.
+    for l in lines[:LIMIT]:
+        print(l[:WIDTH])
+    print("ok")
+elif cmd == "add":
+    t = " ".join(sys.stdin.readline().split())
+    t = "".join(c for c in t if c.isprintable())
+    if not t:
+        print("error: empty note")
+    elif len(t) > WIDTH:
+        print("error: too long (%d characters, at most %d)" % (len(t), WIDTH))
+    elif len(lines) >= LIMIT:
+        print("full")
+    else:
+        lines.append(t)
+        save()
+        print(len(lines))
+        print("ok")
+elif cmd == "remove":
+    n = sys.argv[3] if len(sys.argv) > 3 else ""
+    if not (n.isascii() and n.isdigit()) or not 1 <= int(n) <= len(lines):
+        print("error: there is no line %s" % n[:10])
+    else:
+        print(lines.pop(int(n) - 1))
+        save()
+        print("ok")
+else:
+    print("error: usage: assistant memory show|add|remove N")' "$state/memory.md" "$@"
+}
+
 case "${1:-}" in
     serve) serve ;;
     status) status ;;
@@ -262,5 +323,6 @@ case "${1:-}" in
             *) echo "unknown tool: ${2:-}" ;;
         esac ;;
     chat) chat "${2:-}" "${3:-}" ;;
-    *) echo "usage: assistant serve|status|pull|key|tool NAME JSON|chat …" >&2; exit 2 ;;
+    memory) memory "${2:-}" "${3:-}" ;;
+    *) echo "usage: assistant serve|status|pull|key|tool NAME JSON|chat …|memory …" >&2; exit 2 ;;
 esac

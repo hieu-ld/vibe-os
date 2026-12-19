@@ -20,7 +20,7 @@ const src = fs.readFileSync(
     path.join( repo, 'files/system/usr/share/samhie/quickshell/assistant/sessions.js' ), 'utf8'
 ).replace( /^\s*\.pragma\s+library\s*$/m, '' );
 const S = {};
-new Function( 'exports', src + '\n;Object.assign(exports,{HELP,isCommand,parseCommand,newName,toJsonl,fromJsonl,screenItems,parseList,formatList});' )( S );
+new Function( 'exports', src + '\n;Object.assign(exports,{HELP,isCommand,parseCommand,newName,toJsonl,fromJsonl,screenItems,parseList,formatList,formatMemory,memoryAdded,memoryBlock,MEMORY_FULL});' )( S );
 
 let failed = 0;
 function check( name, ok, detail ) {
@@ -42,6 +42,12 @@ check( '/xyz → help', S.isCommand( '/xyz' ) && S.parseCommand( '/xyz' ).cmd ==
 check( '"/etc/fstab là gì?" là câu hỏi', !S.isCommand( '/etc/fstab là gì?' ) );
 check( '"/" trơn là câu hỏi', !S.isCommand( '/' ) && !S.isCommand( '/ abc' ) );
 check( 'câu thường không phải lệnh', !S.isCommand( 'máy có lỗi /clear không' ) );
+check( '/memory', same( S.parseCommand( '/memory' ), { cmd: 'memory', action: 'show' } ) );
+check( '/memory add giữ nguyên chữ', same( S.parseCommand( '/Memory  ADD  Mình thích  câu ngắn ' ), { cmd: 'memory', action: 'add', text: 'Mình thích  câu ngắn' } ) );
+check( '/memory add rỗng', same( S.parseCommand( '/memory add' ), { cmd: 'memory', action: 'add', text: '' } ) );
+check( '/memory remove 12', same( S.parseCommand( '/memory remove 12' ), { cmd: 'memory', action: 'remove', n: 12 } ) );
+check( '/memory remove x → help', S.parseCommand( '/memory remove x' ).cmd === 'help' );
+check( '/memory xoá → help', S.parseCommand( '/memory xoá 1' ).cmd === 'help' );
 check( 'tên phiên', S.newName( new Date( 2026, 11, 19, 9, 5, 7 ) ) === '20261219-090507' );
 
 // ---- 2. history ↔ JSONL, dựng lại màn hình ------------------------------
@@ -65,6 +71,15 @@ const list = S.parseList( [ '1\t20261219-160007\t2026-12-19 16:20\tcâu hỏi s�
 check( 'đọc dòng đúng, bỏ dòng sai', list.length === 1 && list[ 0 ].name === '20261219-160007' && list[ 0 ].n === 1 );
 check( 'đánh dấu phiên đang mở', S.formatList( list, '20261219-160007' ).includes( '(open now)' ) );
 check( 'rỗng', S.formatList( [], '' ) === 'No saved chats yet.' );
+
+// ---- 3b. Sổ ghi nhớ (chữ hiện ra) ---------------------------------------
+console.log( '\n[3b] Sổ ghi nhớ' );
+check( 'sổ rỗng', S.formatMemory( [] ).startsWith( 'Memory is empty' ) );
+check( 'sổ đánh số, đếm dòng', S.formatMemory( [ 'a', 'b' ] ).includes( '(2/50 lines)' ) && S.formatMemory( [ 'a', 'b' ] ).includes( '2. b' ) );
+check( 'dưới 45 không nhắc', !S.memoryAdded( 44 ).includes( 'nearly full' ) );
+check( 'từ 45 nhắc sắp đầy', S.memoryAdded( 45 ).includes( 'nearly full' ) && S.memoryAdded( 50 ).includes( '50/50' ) );
+check( 'khối system prompt rỗng khi sổ rỗng', S.memoryBlock( '\nX:', [] ) === '' );
+check( 'khối system prompt', S.memoryBlock( '\nX:', [ 'a', 'b' ] ) === '\nX:\n- a\n- b' );
 
 // ---- 4. Script: lưu, liệt kê, mở lại (gpg thật, HOME tạm) ----------------
 console.log( '\n[4] Script assistant chat (gpg)' );
@@ -118,6 +133,29 @@ if ( spawnSync( 'gpg', [ '--version' ] ).status !== 0 ) {
     const kept = fs.readdirSync( chats ).filter( f => f.endsWith( '.jsonl.gpg' ) );
     check( 'giờ lùi: phiên vừa lưu vẫn còn, tổng 5', kept.includes( '20261221-000000.jsonl.gpg' ) && kept.length === 5, kept.join( ' ' ) );
     check( 'current = phiên lưu cuối', fs.readFileSync( path.join( chats, 'current' ), 'utf8' ).trim() === '20261221-000000' );
+
+    // ---- 5. Sổ ghi nhớ (script) ----
+    console.log( '\n[5] Script assistant memory' );
+    const mem = ( args, input ) => {
+        const r = spawnSync( helper, [ 'memory', ...args ], { input, env, encoding: 'utf8' } );
+        const lines = r.stdout.replace( /\n+$/, '' ).split( '\n' );
+        return { status: lines.pop(), lines };
+    };
+    check( 'sổ rỗng', same( mem( [ 'show' ], '' ), { status: 'ok', lines: [] } ) );
+    const a1 = mem( [ 'add' ], 'Mình tên Rogg,\t  thích câu ngắn\n' );
+    check( 'thêm, gộp khoảng trắng, báo tổng', a1.status === 'ok' && a1.lines[ 0 ] === '1' );
+    check( 'đọc lại', same( mem( [ 'show' ], '' ).lines, [ 'Mình tên Rogg, thích câu ngắn' ] ) );
+    check( 'rỗng bị từ chối', mem( [ 'add' ], '   \n' ).status.startsWith( 'error' ) );
+    check( 'quá 200 ký tự bị từ chối', mem( [ 'add' ], 'ầ'.repeat( 201 ) + '\n' ).status.startsWith( 'error: too long' ) );
+    check( 'đúng 200 ký tự có dấu thì được', mem( [ 'add' ], 'ầ'.repeat( 200 ) + '\n' ).status === 'ok' );
+    check( 'ký tự điều khiển bị bỏ', mem( [ 'add' ], 'a\u0007b\u001b[31mc\n' ).status === 'ok' && mem( [ 'show' ], '' ).lines[ 2 ] === 'ab[31mc' );
+    for ( let i = 4; i <= 50; i++ ) mem( [ 'add' ], 'dòng ' + i + '\n' );
+    check( 'đủ 50 dòng thì từ chối', mem( [ 'add' ], 'thừa\n' ).status === 'full' && mem( [ 'show' ], '' ).lines.length === 50 );
+    const r1 = mem( [ 'remove', '1' ] );
+    check( 'xoá dòng 1, in lại dòng đã xoá', r1.status === 'ok' && r1.lines[ 0 ] === 'Mình tên Rogg, thích câu ngắn' && mem( [ 'show' ], '' ).lines.length === 49 );
+    check( 'xoá số không có', mem( [ 'remove', '99' ] ).status.startsWith( 'error' ) && mem( [ 'remove', '../x' ] ).status.startsWith( 'error' ) );
+    const memFile = path.join( home, '.local/state/samhie/assistant/memory.md' );
+    check( 'memory.md chỉ chủ đọc được (0600)', ( fs.statSync( memFile ).mode & 0o777 ) === 0o600 );
     fs.rmSync( home, { recursive: true, force: true } );
 }
 

@@ -13,7 +13,9 @@
 // hỏi). Không có công cụ nào sửa, xoá hay chạy lệnh.
 //
 // Lịch sử chỉ nằm trong bộ nhớ: đóng/mở khung vẫn còn, nút "New chat" hoặc
-// đăng xuất là mất — không ghi ra đĩa.
+// đăng xuất là mất — không ghi ra đĩa. Chat dài thì chỉ phần gần đây được gửi
+// cho model (cắt ngữ cảnh, xem context.js); thanh nhỏ trên ô nhập cho biết
+// đã dùng bao nhiêu trong 32k.
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -21,6 +23,7 @@ import Quickshell.Wayland
 import ".."
 import "../bar"
 import "../colors.js" as Colors
+import "context.js" as Context
 
 PanelWindow {
     id: root
@@ -236,8 +239,34 @@ PanelWindow {
     property int toolRounds: 0
 
     // Tin nhắn hiện trên màn hình: role "user" | "assistant" | "note" (dòng
-    // nhỏ "Read the system log" khi model dùng công cụ).
+    // nhỏ "Read the system log" khi model dùng công cụ) | "info" (dòng nhỏ
+    // khi khung bỏ bớt tin cũ cho vừa ngữ cảnh).
     ListModel { id: chat }
+
+    // ── Ngữ cảnh ───────────────────────────────────────────────────────────
+    // Khớp -c 32768 trong script assistant; lỗi vượt ngữ cảnh có n_ctx thì
+    // lấy theo đó.
+    property int ctxSize: 32768
+    // Chừa 4k cho câu trả lời: gửi tới ~28k thì bắt đầu cắt, cắt xuống ~20k.
+    readonly property int ctxBudget: ctxSize - 4096
+    readonly property int ctxTarget: Math.round(ctxSize * 0.625)
+    // Token đang nằm trong ngữ cảnh sau câu trả lời vừa rồi (máy chủ báo:
+    // prompt + completion) — số trên thanh đo. 0 = chưa có.
+    property int ctxUsed: 0
+    // Token mỗi ký tự, đo lại sau mỗi câu trả lời. Chưa đo thì 0,5 (2 ký tự
+    // một token, cao hơn thực tế) để cắt sớm còn hơn vượt.
+    property real tokPerChar: 0.5
+    // Số ký tự của lần gửi gần nhất, để đo tokPerChar.
+    property int sentChars: 0
+    // Vị trí cắt trong history (context.js): chỉ tiến; New chat thì về 0.
+    property var trim: ({ start: 0, shrink: 0 })
+    // Mỗi câu hỏi chỉ hỏi lại một lần khi máy chủ báo vượt ngữ cảnh.
+    property bool ctxRetried: false
+    // Lỗi máy chủ gửi về trong lần hỏi đang chạy (context.js errorOf).
+    property var serverError: null
+    readonly property string trimNote:
+        "\nEarlier parts of this chat were left out to fit your memory. If the user refers to " +
+        "something you can no longer see, say so instead of guessing."
 
     function send(text) {
         const q = text.trim()
@@ -247,7 +276,8 @@ PanelWindow {
         chat.append({ role: "user", text: q })
         history = history.concat([{ role: "user", content: q }])
         toolRounds = 0
-        request()
+        ctxRetried = false
+        request(false)
     }
 
     function newChat() {
@@ -255,6 +285,8 @@ PanelWindow {
         chat.clear()
         history = []
         lastError = ""
+        trim = { start: 0, shrink: 0 }
+        ctxUsed = 0
     }
 
     // Chép cả cuộc trò chuyện (chữ thường) vào clipboard để dán cho người
@@ -265,7 +297,7 @@ PanelWindow {
         for (let i = 0; i < chat.count; i++) {
             const m = chat.get(i)
             lines.push(m.role === "user" ? "You: " + m.text
-                : m.role === "note" ? "(" + m.text + ")"
+                : m.role === "note" || m.role === "info" ? "(" + m.text + ")"
                 : "S-bot: " + m.text)
         }
         copyProc.body = lines.join("\n\n") + "\n"
@@ -286,6 +318,8 @@ PanelWindow {
     function stopAnswer() {
         if (chatProc.running)
             chatProc.signal(15)
+        else if (phase === "thinking")
+            phase = "" // đang chờ hỏi lại (vượt ngữ cảnh): bỏ luôn
         if (phase === "tool") {
             // Đang chạy công cụ: bỏ những cái còn lại. Model đã xin gọi thì
             // lịch sử phải có kết quả cho từng lời gọi, không thì câu sau lỗi.
@@ -305,15 +339,28 @@ PanelWindow {
     property var calls: []
     property string finish: ""
 
-    function request() {
+    // force: máy chủ vừa báo vượt ngữ cảnh → bỏ thêm ít nhất một lượt.
+    function request(force) {
         answer = ""
         calls = []
         finish = ""
+        serverError = null
         phase = "thinking"
+        // Ký tự gửi kèm mỗi lần, không cắt được: system prompt + công cụ.
+        const fixed = (systemPrompt + identity + trimNote).length + JSON.stringify(tools).length
+        const p = Context.plan(history, trim, fixed, tokPerChar, ctxBudget, ctxTarget, force)
+        if (p.dropped > 0 && !force)
+            chat.append({ role: "info", text: "Older messages left out so S-bot has room" })
+        trim = { start: p.start, shrink: p.shrink }
+        const system = systemPrompt + identity + (p.start > 0 ? trimNote : "")
+        sentChars = fixed + JSON.stringify(p.messages).length
         chatProc.body = JSON.stringify({
-            messages: [{ role: "system", content: systemPrompt + identity }].concat(history),
+            messages: [{ role: "system", content: system }].concat(p.messages),
             tools: tools,
             stream: true,
+            // Câu trả lời cuối có usage.prompt_tokens → thanh đo + tỉ lệ
+            // token/ký tự cho lần cắt sau.
+            stream_options: { include_usage: true },
             // 0,3 thay mặc định 0,8 của máy chủ: ít thêm thắt hơn (đo bằng
             // tools/sbot-eval.py 2026-10-26: 33/36 câu đạt so với 28/36).
             // Thinking bật thì chậm gấp ba (trung vị 7 s, lâu nhất 35 s) và
@@ -348,6 +395,13 @@ PanelWindow {
     // (đo: chỉ sự kiện đầu đọc được) — cắt khoảng trắng trước khi xét.
     function onStreamLine(raw) {
         const line = raw.trim()
+        // Lỗi: thân lỗi HTTP (curl --fail-with-body in ra stdout) hoặc sự
+        // kiện lỗi giữa luồng.
+        const err = Context.errorOf(line)
+        if (err) {
+            serverError = err
+            return
+        }
         if (!line.startsWith("data: "))
             return
         const data = line.slice(6).trim()
@@ -355,6 +409,10 @@ PanelWindow {
             return
         let j
         try { j = JSON.parse(data) } catch (e) { return }
+        // usage có thể nằm trong khúc cuối có finish_reason hoặc một khúc
+        // riêng không có choices (include_usage) — đọc trước khi xét choices.
+        if (j.usage && j.usage.prompt_tokens > 0)
+            onUsage(j.usage.prompt_tokens, j.usage.completion_tokens || 0)
         const ch = j.choices && j.choices[0]
         if (!ch)
             return
@@ -386,13 +444,43 @@ PanelWindow {
             finish = ch.finish_reason
     }
 
+    function onUsage(prompt, completion) {
+        ctxUsed = prompt + completion
+        if (sentChars > 0)
+            tokPerChar = Math.min(1, Math.max(0.15, prompt / sentChars))
+    }
+
     function onAnswerDone(code) {
-        if (code !== 0 && finish === "") {
+        // Máy chủ báo vượt ngữ cảnh (ước tính lệch): đo lại tỉ lệ bằng số
+        // token nó báo, bỏ thêm một lượt, hỏi lại một lần.
+        if (serverError && Context.isContextError(serverError) && answer === "" && code !== 143) {
+            if (serverError.n_ctx > 0)
+                ctxSize = serverError.n_ctx
+            if (serverError.n_prompt_tokens > 0 && sentChars > 0)
+                tokPerChar = Math.min(1, Math.max(0.15, serverError.n_prompt_tokens / sentChars))
+            if (!ctxRetried) {
+                ctxRetried = true
+                chat.append({ role: "info", text: "Memory was full: left out older messages, asked again" })
+                // Gọi lại sau khi onExited xong hẳn: đặt running = true ngay
+                // trong onExited của chính Process đó thì chưa chắc chạy.
+                Qt.callLater(() => {
+                    if (root.phase === "thinking")
+                        root.request(true)
+                })
+                return
+            }
+            phase = ""
+            lastError = "S-bot's memory is full. Start a new chat."
+            console.warn("assistant:", JSON.stringify(serverError))
+            return
+        }
+        if ((code !== 0 && finish === "") || serverError) {
             phase = ""
             // 143 = bấm Stop (SIGTERM): giữ phần đã trả lời, không báo lỗi.
             if (code !== 143) {
-                lastError = "S-bot couldn't answer (curl " + code + ")."
-                console.warn("assistant:", chatErr.text)
+                lastError = "S-bot couldn't answer (" + (serverError
+                    ? String(serverError.message || "server error").slice(0, 80) : "curl " + code) + ")."
+                console.warn("assistant:", chatErr.text, serverError ? JSON.stringify(serverError) : "")
             }
             if (answer !== "")
                 history = history.concat([{ role: "assistant", content: answer }])
@@ -423,7 +511,7 @@ PanelWindow {
 
     function runNextTool() {
         if (pendingTools.length === 0) {
-            request()
+            request(false)
             return
         }
         phase = "tool"
@@ -722,7 +810,8 @@ PanelWindow {
             x: 12
             y: head.y + head.height + 10
             width: parent.width - 24
-            height: composer.y - y - 10
+            // Chừa một dòng trên ô nhập khi có lỗi hoặc thanh đo.
+            height: (errorLine.visible || meter.visible ? composer.y - 24 : composer.y) - y - 10
             clip: true
             spacing: 10
             boundsBehavior: Flickable.StopAtBounds
@@ -753,7 +842,7 @@ PanelWindow {
                 required property string text
                 width: list.width
                 height: role === "user" ? bubble.height
-                      : role === "note" ? note.height
+                      : role === "note" || role === "info" ? note.height
                       : reply.height
 
                 // Câu hỏi: bong bóng bên phải.
@@ -784,12 +873,12 @@ PanelWindow {
                 // Dòng nhỏ khi model dùng công cụ.
                 Row {
                     id: note
-                    visible: msg.role === "note"
+                    visible: msg.role === "note" || msg.role === "info"
                     height: visible ? 22 : 0
                     spacing: 6
                     SamhieIcon {
                         anchors.verticalCenter: parent.verticalCenter
-                        iconName: "system-search"
+                        iconName: msg.role === "info" ? "edit-clear-history" : "system-search"
                         size: 14
                         color: Theme.c.textMuted
                     }
@@ -993,14 +1082,50 @@ PanelWindow {
 
         // Lỗi của câu trả lời vừa rồi — ngay trên ô nhập.
         Text {
+            id: errorLine
             visible: root.lastError !== "" && !setup.visible
             x: 16
+            width: meter.visible ? meter.x - x - 8 : parent.width - 32
+            elide: Text.ElideRight
             y: composer.y - height - 2
             text: root.lastError
+            textFormat: Text.PlainText
             color: Theme.c.danger
             font.family: Colors.fonts.ui
             font.weight: Colors.fonts.uiWeight
             font.pixelSize: 20
+        }
+
+        // Thanh đo ngữ cảnh, vd "18k / 32k": số máy chủ báo sau câu trả lời
+        // vừa rồi. Vàng khi đã tới chỗ bắt đầu cắt.
+        Row {
+            id: meter
+            visible: root.ctxUsed > 0 && !setup.visible
+            anchors.right: parent.right
+            anchors.rightMargin: 16
+            y: composer.y - height - 4
+            spacing: 6
+            Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: 56
+                height: 4
+                radius: 2
+                color: Qt.alpha(Theme.c.text, 0.15)
+                Rectangle {
+                    width: parent.width * Math.min(1, root.ctxUsed / root.ctxSize)
+                    height: parent.height
+                    radius: 2
+                    color: root.ctxUsed >= root.ctxBudget ? Theme.c.warning : Theme.c.accent
+                }
+            }
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                text: Math.round(root.ctxUsed / 1024) + "k / " + Math.round(root.ctxSize / 1024) + "k"
+                color: Theme.c.textMuted
+                font.family: Colors.fonts.ui
+                font.weight: Colors.fonts.uiWeight
+                font.pixelSize: 18
+            }
         }
     }
 

@@ -1,0 +1,15 @@
+# Trang hộp cát của S-bot được vào (chỉ HTTPS). Mỗi dòng một tên miền; một
+# tên cho cả các tên con (github.com → api.github.com, codeload.github.com).
+# Bản của người dùng: ~/.config/samhie/sandbox-allowed-domains (chép từ file
+# này lần đầu). Sửa xong thì lần chạy lệnh sau tự áp dụng.
+
+# Fedora (tài liệu, máy chủ gói)
+fedoraproject.org
+# Flathub
+flathub.org
+# GitHub (githubusercontent.com: file raw, bản phát hành)
+github.com
+githubusercontent.com
+# PyPI (pythonhosted.org: nơi chứa file của gói)
+pypi.org
+pythonhosted.org

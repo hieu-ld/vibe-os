@@ -20,7 +20,7 @@ const src = fs.readFileSync(
     path.join( repo, 'files/system/usr/share/samhie/quickshell/assistant/sessions.js' ), 'utf8'
 ).replace( /^\s*\.pragma\s+library\s*$/m, '' );
 const S = {};
-new Function( 'exports', src + '\n;Object.assign(exports,{HELP,isCommand,parseCommand,newName,toJsonl,fromJsonl,screenItems,parseList,formatList,formatMemory,memoryAdded,memoryBlock,MEMORY_FULL});' )( S );
+new Function( 'exports', src + '\n;Object.assign(exports,{HELP,isCommand,parseCommand,newName,toJsonl,fromJsonl,screenItems,parseList,formatList,formatMemory,memoryAdded,memoryBlock,MEMORY_FULL,sandboxCommand});' )( S );
 
 let failed = 0;
 function check( name, ok, detail ) {
@@ -48,6 +48,10 @@ check( '/memory add rỗng', same( S.parseCommand( '/memory add' ), { cmd: 'memo
 check( '/memory remove 12', same( S.parseCommand( '/memory remove 12' ), { cmd: 'memory', action: 'remove', n: 12 } ) );
 check( '/memory remove x → help', S.parseCommand( '/memory remove x' ).cmd === 'help' );
 check( '/memory xoá → help', S.parseCommand( '/memory xoá 1' ).cmd === 'help' );
+check( '/sandbox', same( S.parseCommand( '/sandbox' ), { cmd: 'sandbox', action: 'status' } ) && same( S.parseCommand( '/sandbox Reset' ), { cmd: 'sandbox', action: 'reset' } ) );
+check( '/sandbox lạ → help', S.parseCommand( '/sandbox rm -rf' ).cmd === 'help' );
+check( 'lệnh hộp cát hiện nguyên văn', S.sandboxCommand( JSON.stringify( { command: "echo 'hi' && ls" } ) ) === "echo 'hi' && ls" && S.sandboxCommand( '{bad' ) === '(no command)' );
+check( 'mở lại phiên: lệnh hộp cát thành dòng "run"', same( S.screenItems( [ { role: 'assistant', content: '', tool_calls: [ { id: 'a', function: { name: 'run_in_sandbox', arguments: '{"command":"ls"}' } } ] } ], {} ), [ { role: 'run', text: 'ls' } ] ) );
 check( 'tên phiên', S.newName( new Date( 2026, 11, 19, 9, 5, 7 ) ) === '20261219-090507' );
 
 // ---- 2. history ↔ JSONL, dựng lại màn hình ------------------------------

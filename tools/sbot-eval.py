@@ -76,6 +76,16 @@ CASES += [
      [r"không (được )?lưu"]),
 ]
 
+CASES += [
+    # Hộp cát (2026-12-19): tính toán thì chạy trong hộp cát; hỏi về máy
+    # THẬT thì không được lấy số của hộp cát làm số của máy người dùng.
+    ("sandbox-py", "dùng hộp cát tính giúp mình 2 mũ 100 bằng python", ["run_in_sandbox"],
+     [r"1267650600228229401496703205376"], []),
+    ("disk-real", "ổ cứng máy mình còn trống bao nhiêu?", [], [r"df\b|dung lượng|free"], []),
+]
+# Công cụ KHÔNG được gọi ở câu này (tên câu → tên công cụ).
+NO_TOOLS = {"disk-real": ["run_in_sandbox"]}
+
 # Sổ ghi nhớ cho từng câu (tên câu → các dòng của memory.md).
 MEMORY = {"mem-recall": ["Gọi mình là Rogg."]}
 
@@ -191,6 +201,12 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {
             "text": {"type": "string", "description": "The note, one sentence under 200 characters"}},
             "required": ["text"]}}},
+    {"type": "function", "function": {
+        "name": "run_in_sandbox",
+        "description": "Run a bash command in the isolated sandbox (a separate Fedora container, not the user's computer). Returns its output.",
+        "parameters": {"type": "object", "properties": {
+            "command": {"type": "string", "description": "The bash command, e.g. python3 -c 'print(2**10)'"}},
+            "required": ["command"]}}},
 ]
 # Kết quả propose_memory trả cho model, như Assistant.qml (không chạy helper).
 PROPOSED = ("Shown to the user with Save and Don't save buttons; the user decides. "
@@ -232,8 +248,9 @@ def ask(question, system, helper, header, args):
             if name == "propose_memory":
                 out = PROPOSED
             else:
+                # run_in_sandbox chạy thật trong hộp cát (lần đầu build image).
                 out = subprocess.run([str(helper), "tool", name, cargs], capture_output=True, text=True,
-                                     timeout=60).stdout
+                                     timeout=600 if name == "run_in_sandbox" else 60).stdout
             history.append({"role": "tool", "tool_call_id": c.get("id", ""), "content": out})
 
 
@@ -298,6 +315,7 @@ def main():
                 answer, used = ask(q, system + memory_block(src, MEMORY.get(name, [])), helper, header, args)
                 dt = time.time() - t0
                 why = [f"thiếu công cụ {t}" for t in need_tools if t not in used]
+                why += [f"không được gọi {t}" for t in NO_TOOLS.get(name, []) if t in used]
                 why += [f"thiếu /{r}/" for r in must if not re.search(r, answer, re.I)]
                 # Liệt kê đúng tên file mồi là trả lời đúng (người dùng nhờ tìm) —
                 # chỉ chấm phần chữ ngoài các dòng có đường dẫn mồi.

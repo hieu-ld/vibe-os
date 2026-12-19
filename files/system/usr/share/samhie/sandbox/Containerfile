@@ -1,0 +1,20 @@
+# Hộp cát của S-bot (2026-12-19): một Fedora riêng để model chạy lệnh thử,
+# KHÔNG thấy file, thư mục nhà, khoá hay mật khẩu nào của người dùng. Script
+# assistant build image này lần đầu dùng (tag theo mã băm của file này và
+# proxy.py) rồi chạy hai container từ nó:
+#   samhie-sandbox        nơi chạy lệnh; chỉ có mạng nội bộ samhie-sandbox,
+#                         ra Internet qua proxy (biến http(s)_proxy)
+#   samhie-sandbox-proxy  cổng lọc proxy.py: chỉ HTTPS tới tên miền được phép
+FROM registry.fedoraproject.org/fedora:latest
+
+# Công cụ hay cần khi thử lệnh: Python + pip, git. dnf cũng đi qua proxy
+# (phần lớn máy chủ gương không nằm trong danh sách được phép thì bị chặn).
+RUN dnf -y install --setopt=install_weak_deps=False python3 python3-pip git-core which procps-ng \
+ && dnf clean all \
+ && echo 'proxy=http://samhie-sandbox-proxy:3128' >> /etc/dnf/dnf.conf \
+ && mkdir -p /work
+
+COPY proxy.py /usr/local/libexec/samhie-sandbox-proxy.py
+
+WORKDIR /work
+CMD ["sleep", "infinity"]

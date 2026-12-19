@@ -18,6 +18,8 @@ var HELP = "Commands:\n" +
     "/memory add <note>: add a note (one line, at most 200 characters)\n" +
     "/memory remove N: remove note number N\n" +
     "/compact: summarize the older part of this chat now to free up memory\n" +
+    "/sandbox: show S-bot's sandbox and the sites it may reach\n" +
+    "/sandbox reset: erase the sandbox and start it fresh\n" +
     "/help: this list";
 
 // Sổ ghi nhớ (bước 3): giới hạn giống script assistant.
@@ -36,6 +38,13 @@ function isCommand( text ) {
 function parseCommand( text ) {
     var parts = text.trim().split( /\s+/ );
     var cmd = parts[ 0 ].slice( 1 ).toLowerCase();
+    if ( cmd === "sandbox" ) {
+        if ( parts.length === 1 )
+            return { cmd: "sandbox", action: "status" };
+        if ( parts.length === 2 && parts[ 1 ].toLowerCase() === "reset" )
+            return { cmd: "sandbox", action: "reset" };
+        return { cmd: "help" };
+    }
     if ( cmd === "memory" ) {
         var sub = ( parts[ 1 ] || "" ).toLowerCase();
         if ( parts.length === 1 )
@@ -115,7 +124,10 @@ function screenItems( history, toolNotes ) {
             var calls = m.tool_calls || [];
             for ( var k = 0; k < calls.length; k++ ) {
                 var name = calls[ k ].function ? calls[ k ].function.name : "";
-                out.push( { role: "note", text: toolNotes[ name ] || ( "Used " + name ) } );
+                if ( name === "run_in_sandbox" )
+                    out.push( { role: "run", text: sandboxCommand( calls[ k ].function.arguments ) } );
+                else
+                    out.push( { role: "note", text: toolNotes[ name ] || ( "Used " + name ) } );
             }
         }
     }
@@ -173,4 +185,14 @@ function memoryBlock( intro, lines ) {
     for ( var i = 0; i < lines.length; i++ )
         out += "\n- " + lines[ i ];
     return out;
+}
+
+// Lệnh trong đối số JSON của run_in_sandbox, để hiện trên màn hình.
+function sandboxCommand( args ) {
+    try {
+        var a = JSON.parse( args || "{}" );
+        if ( typeof a.command === "string" && a.command.trim() !== "" )
+            return a.command.length > 2000 ? a.command.slice( 0, 2000 ) + " …" : a.command;
+    } catch ( e ) {}
+    return "(no command)";
 }

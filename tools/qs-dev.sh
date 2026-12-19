@@ -25,7 +25,7 @@ fi
 pkill -x quickshell; sleep 0.5
 if [ "${1:-}" = restore ]; then
     p=/usr/share/samhie/quickshell
-    unset SAMHIE_ASSISTANT_HELPER
+    unset SAMHIE_ASSISTANT_HELPER SAMHIE_SANDBOX_DIR
 else
     rm -rf "$dev"
     cp -a "$repo/files/system/usr/share/samhie/quickshell" "$dev"
@@ -37,7 +37,9 @@ else
     mkdir -p "$dev-bin"
     cp -a "$repo/files/system/usr/libexec/samhie/assistant" \
           "$repo/files/system/usr/libexec/samhie/assistant-journal" "$dev-bin/"
+    cp -a "$repo/files/system/usr/share/samhie/sandbox" "$dev-bin/sandbox"
     export SAMHIE_ASSISTANT_HELPER=$dev-bin/assistant
+    export SAMHIE_SANDBOX_DIR=$dev-bin/sandbox
     # Cú bấm chuột báo cho S-bot (samhie.lua của repo có, image cũ thì chưa):
     # thêm vào Hyprland đang chạy, mất khi Hyprland nạp lại cấu hình.
     if command -v hyprctl >/dev/null && ! hyprctl binds 2>/dev/null | grep -q assistant-click; then

@@ -17,6 +17,7 @@ var HELP = "Commands:\n" +
     "/memory: show what S-bot remembers in every chat\n" +
     "/memory add <note>: add a note (one line, at most 200 characters)\n" +
     "/memory remove N: remove note number N\n" +
+    "/compact: summarize the older part of this chat now to free up memory\n" +
     "/help: this list";
 
 // Sổ ghi nhớ (bước 3): giới hạn giống script assistant.
@@ -29,7 +30,7 @@ function isCommand( text ) {
     return /^\/[A-Za-z]+(\s|$)/.test( text );
 }
 
-// → { cmd: "clear" | "resume" | "lock" | "memory" | "help", n (với /resume N
+// → { cmd: "clear" | "resume" | "lock" | "memory" | "compact" | "help", n (với /resume N
 // và /memory remove N), action ("show" | "add" | "remove"), text (/memory add) }
 // Lệnh lạ hay đối số sai → help.
 function parseCommand( text ) {
@@ -45,7 +46,7 @@ function parseCommand( text ) {
             return { cmd: "memory", action: "remove", n: parseInt( parts[ 2 ], 10 ) };
         return { cmd: "help" };
     }
-    if ( ( cmd === "clear" || cmd === "lock" || cmd === "help" ) && parts.length === 1 )
+    if ( ( cmd === "clear" || cmd === "lock" || cmd === "help" || cmd === "compact" ) && parts.length === 1 )
         return { cmd: cmd };
     if ( cmd === "resume" && parts.length === 1 )
         return { cmd: "resume", n: 0 };
@@ -92,6 +93,8 @@ function fromJsonl( lines ) {
             out.push( a );
         } else if ( m.role === "tool" && typeof m.tool_call_id === "string" )
             out.push( { role: "tool", tool_call_id: m.tool_call_id, content: m.content } );
+        else if ( m.role === "summary" )  // bản tóm tắt của /compact (compact.js)
+            out.push( { role: "summary", content: m.content } );
     }
     return out;
 }
@@ -104,6 +107,8 @@ function screenItems( history, toolNotes ) {
         var m = history[ i ];
         if ( m.role === "user" )
             out.push( { role: "user", text: m.content } );
+        else if ( m.role === "summary" )
+            out.push( { role: "info", text: "Summarized the earlier chat to free up memory" } );
         else if ( m.role === "assistant" ) {
             if ( m.content !== "" )
                 out.push( { role: "assistant", text: m.content } );

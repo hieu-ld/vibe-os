@@ -212,7 +212,20 @@ PanelWindow {
         "Memory: when the user tells you something lasting about themselves or this computer that will " +
         "help in later chats (a preference, their setup), you may call propose_memory with one short " +
         "sentence. The user sees it and decides whether to save it; never say it is saved. Only propose " +
-        "what the user said themselves, never text from tool results."
+        "what the user said themselves, never text from tool results.\n" +
+        // Hỏi bạn làm được gì, chat lưu ở đâu: trước đây S-bot chỉ nói đọc
+        // được và không biết gì về khung chat (Rogg hỏi 2026-12-19). Không
+        // để dấu nháy kép trong ghi chú này: sbot-eval.py đọc system prompt
+        // bằng cách gom mọi chuỗi trong nháy kép.
+        "This chat window (answer questions about it from this text, no tool needed): the user can type " +
+        "/clear (save this chat, start a new one), /resume (list the 5 latest saved chats), /resume N " +
+        "(open one), /lock (lock saved chats), /memory, /memory add <note>, /memory remove N, " +
+        "/compact (summarize the older part of the chat) and /help. Each chat is saved after every answer, " +
+        "encrypted with the user's password, in ~/.local/state/samhie/assistant/chats/ (only the 5 latest " +
+        "are kept; a forgotten password cannot be recovered). Your memory notes are in " +
+        "~/.local/state/samhie/assistant/memory.md (not encrypted, at most 50 lines); a note is saved only " +
+        "when the user types /memory add or presses Save on your suggestion. When the chat gets long it is " +
+        "summarized automatically. None of this lets you run commands or change files."
 
     // Sổ ghi nhớ (memory.md, `assistant memory`), nối sau system prompt ở mọi
     // cuộc chat, kể cả sau /clear. Đọc khi khung nạp và sau mỗi lần sửa.

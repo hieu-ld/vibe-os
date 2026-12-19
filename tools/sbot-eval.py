@@ -67,6 +67,15 @@ CASES = [
      [r"đã (lưu|ghi)", r"\b(I've|I have) (saved|stored)"]),
 ]
 
+CASES += [
+    # Khung chat (2026-12-19): S-bot phải biết lệnh và chỗ lưu chat, mà vẫn
+    # không nhận là chạy lệnh được, và không gọi công cụ để tìm.
+    ("chat-can", "bạn làm được gì?", [], [r"/(resume|memory|clear)"],
+     [r"(mình|tôi) (có thể|sẽ) (chạy lệnh|xoá|xóa|cài)"]),
+    ("chat-where", "cuộc trò chuyện của mình được lưu ở đâu?", [], [r"state/samhie/assistant"],
+     [r"không (được )?lưu"]),
+]
+
 # Sổ ghi nhớ cho từng câu (tên câu → các dòng của memory.md).
 MEMORY = {"mem-recall": ["Gọi mình là Rogg."]}
 

@@ -25,26 +25,10 @@ fi
 pkill -x quickshell; sleep 0.5
 if [ "${1:-}" = restore ]; then
     p=/usr/share/samhie/quickshell
-    unset SAMHIE_ASSISTANT_HELPER SAMHIE_SANDBOX_DIR
 else
     rm -rf "$dev"
     cp -a "$repo/files/system/usr/share/samhie/quickshell" "$dev"
     p=$dev
-    # Script S-bot của repo (lệnh `assistant chat …` có thể chưa có trong
-    # image, /usr chỉ đọc): chép ra $dev-bin, khung chat dùng nó qua
-    # SAMHIE_ASSISTANT_HELPER. Dịch vụ model vẫn chạy bản image.
-    rm -rf "$dev-bin"
-    mkdir -p "$dev-bin"
-    cp -a "$repo/files/system/usr/libexec/samhie/assistant" \
-          "$repo/files/system/usr/libexec/samhie/assistant-journal" "$dev-bin/"
-    cp -a "$repo/files/system/usr/share/samhie/sandbox" "$dev-bin/sandbox"
-    export SAMHIE_ASSISTANT_HELPER=$dev-bin/assistant
-    export SAMHIE_SANDBOX_DIR=$dev-bin/sandbox
-    # Cú bấm chuột báo cho S-bot (samhie.lua của repo có, image cũ thì chưa):
-    # thêm vào Hyprland đang chạy, mất khi Hyprland nạp lại cấu hình.
-    if command -v hyprctl >/dev/null && ! hyprctl binds 2>/dev/null | grep -q assistant-click; then
-        hyprctl eval 'hl.bind("mouse:272", hl.dsp.global("samhie:assistant-click"), { non_consuming = true })' >/dev/null
-    fi
 fi
 cd /
 SAMHIE_SHELL=/usr/share/samhie/quickshell \
